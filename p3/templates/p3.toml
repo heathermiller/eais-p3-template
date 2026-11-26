@@ -1,0 +1,32 @@
+# Settings for the p3 tool. Run `python -m p3 doctor` after you change them.
+
+# The file with your predict(case) function, and setup() if you need one.
+predict = "system/predict.py"
+
+# If your system isn't in Python, set a command instead. For each case, p3 starts the command, writes the case as
+# JSON on its standard input, and reads {"output": ..., "cost_usd": ...} as JSON from its standard output.
+# Write the command as a list of words. (Text such as "node system/predict.js" also works; p3 splits it at spaces
+# like a shell, which can go wrong on Windows paths.)
+# command = ["node", "system/predict.js"]
+# setup_command = ["node", "system/setup.js"]
+
+# The file with your score(case, output) function.
+score = "score.py"
+
+# The model your system calls, e.g. "gpt-4o-mini". p3 writes it in the model column of log.csv.
+model = ""
+
+# The version column of log.csv when you don't give --label.
+label = "simple version"
+
+# How many cases run at the same time, in parallel threads. Raise it only if your predict and score functions are
+# safe to run in several threads at once.
+workers = 1
+
+# The longest a command may take for one case, in seconds. (For a Python predict function, p3 can't stop it.)
+timeout_s = 600
+
+# `python -m p3 freeze` writes the hashes of your test sets here (and freeze_history after `freeze --force`).
+# Don't edit these lines by hand.
+# frozen_test_sha256 = ""
+# frozen_test2_sha256 = ""
