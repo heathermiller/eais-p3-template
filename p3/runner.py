@@ -21,14 +21,19 @@ from pathlib import Path
 
 from . import __version__
 from . import gitops
+from . import openrouter
 from .cases import load_cases, load_scorer_examples, require_cases
-from .common import (FROZEN_SPLITS, atomic_write_bytes, LOG_HEADER, SCORE_TOLERANCE, SPLITS, Lock, P3Error, json_dumps, json_loads,
-                     load_config, load_dotenv, physical_lines, read_json, redact, require_root, say, scores_differ,
-                     sha256_file, utc_now, utc_text, warn, write_json)
+from .common import (FROZEN_SPLITS, atomic_write_bytes, LOG_HEADER, LOG_HEADER_V1, LOG_HEADERS, SCORE_TOLERANCE,
+                     SPLITS, Lock, P3Error, clean_line, json_dumps, json_loads, load_config, load_dotenv,
+                     model_column, name_problem, physical_lines, providers_cell, read_json, read_jsonl, redact,
+                     require_root, say, scores_differ,
+                     sha256_file, unlisted_slugs, utc_now, utc_text, warn, write_json)
 
 DATA_FILES = ("data/dev.jsonl", "data/test.jsonl", "data/test2.jsonl", "data/manifest.jsonl",
               "scorer_examples.jsonl")
 UNFINISHED = ("running", "interrupted")
+SAVED_INVALID = ("{path} has an OpenRouter call with a slug or a provider that we can't save (it looks like a key, or "
+                 "it isn't a plain name), so we saved it as \"invalid\"")
 RUN_ID_SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
@@ -145,21 +150,39 @@ def check_prediction(p):
     except (TypeError, ValueError):
         raise ValueError("predict() returned an output that can't be saved as JSON (or that holds NaN or "
                          "Infinity)") from None
+    providers = p.get("providers", [])
+    shape = ('it must be a list like [{"slug": "qwen/qwen3.6-35b-a3b", "provider": "DeepInfra"}], one entry per '
+             'OpenRouter call')
+    if not (isinstance(providers, list) and all(isinstance(c, dict) for c in providers)):
+        raise ValueError(f"predict() returned providers in the wrong form; {shape}")
+    for n, c in enumerate(providers, 1):
+        for k in ("slug", "provider"):
+            problem = "is missing" if k not in c else name_problem(c[k])
+            if problem:
+                raise ValueError(f"predict() returned providers entry {n}: {k} {problem}")
 
 
 def one_case(system, scorer, case):
     """(prediction line, score entry) for one case. Errors become a score of 0, with the message saved."""
     t0 = time.monotonic()
-    line = {"id": case["id"], "output": None, "cost_usd": 0.0}
-    try:
-        p = system.predict(for_predict(case))
-        check_prediction(p)
-        line["output"], line["cost_usd"] = copy.deepcopy(p["output"]), float(p["cost_usd"])
-    except Exception as e:
-        line["latency_s"] = round(time.monotonic() - t0, 3)
-        line["error"] = short_error(e)
-        return line, {"score": 0.0, "correct": False, "error": "predict failed"}
+    line = {"id": case["id"], "output": None, "cost_usd": 0.0, "providers": []}
+    error, output, cost, returned = None, None, 0.0, []
+    with openrouter.collect() as calls:  # the OpenRouter calls that predict saves with openrouter.record()
+        try:
+            p = system.predict(for_predict(case))
+            check_prediction(p)
+            output, cost = copy.deepcopy(p["output"]), float(p["cost_usd"])
+            returned = [{"slug": c["slug"], "provider": c["provider"]} for c in p.get("providers", [])]
+        except Exception as e:
+            error = e
+    # The case is finished now, so a late record() from a thread can't change `calls` any more.
+    line["providers"] = list(calls)
     line["latency_s"] = round(time.monotonic() - t0, 3)
+    if error is not None:
+        line["error"] = short_error(error)
+        return line, {"score": 0.0, "correct": False, "error": "predict failed"}
+    line["output"], line["cost_usd"] = output, cost
+    line["providers"] += returned
     try:
         s = scorer.score(case, line["output"])
     except Exception as e:
@@ -175,23 +198,71 @@ def short_error(e):
 
 # ---- the log ----------------------------------------------------------------------------------------------------
 
+BOM = "\ufeff"
+
+
+def log_records(data):
+    """[(line number, cells, raw text)] for each record of log.csv bytes, from one csv reader. The raw text is the
+    exact text of the record, with its line end and any byte order mark, so `raw.encode("utf-8", "surrogateescape")`
+    gives back its bytes. Raises P3Error if the csv module can't read the file."""
+    text = data.decode("utf-8", errors="surrogateescape")
+    consumed = []
+
+    def lines():  # the csv reader asks for one line at a time, so we know which lines make up each record
+        for line in io.StringIO(text, newline=""):   # splits at \n, \r\n and \r, and keeps the line ends
+            start = not consumed
+            consumed.append(line)
+            # A byte order mark at the start of a record (the file's, or one a git merge copied into the middle)
+            # isn't part of the first value, and the reader must see a quote right after it as an opening quote.
+            yield line[len(BOM):] if start and line.startswith(BOM) else line
+    reader = csv.reader(lines(), strict=True)
+    out = []
+    try:
+        for cells in reader:
+            out.append((reader.line_num, cells, "".join(consumed)))
+            consumed.clear()
+    except csv.Error as e:
+        raise P3Error(f"log.csv line {reader.line_num}: we can't read it ({e}); a value that starts with \" "
+                      f"must end with \"") from None
+    if consumed and out:   # text after the last record that the reader didn't count as one, e.g. a lone line end
+        n, cells, raw = out[-1]
+        out[-1] = (n, cells, raw + "".join(consumed))
+    return out
+
+
+def header_cells(cells):
+    """`cells` without a byte order mark at the start, if they are the old or the new header; else None."""
+    if cells and cells[0].startswith(BOM):
+        cells = [cells[0][len(BOM):]] + cells[1:]
+    return cells if cells in LOG_HEADERS else None
+
+
 def read_log_raw(root):
-    """(header, [(line number, cells)]) from log.csv; ([], []) if it doesn't exist or is empty."""
+    """(header, [(line number, cells)]) from log.csv; ([], []) if it doesn't exist or is empty. Records after the
+    first that equal the old or the new header (a git merge can leave one) aren't rows."""
     path = Path(root) / "log.csv"
     if not path.is_file():
         return [], []
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        reader = csv.reader(f, strict=True)
-        rows = []
-        try:
-            for cells in reader:
-                rows.append((reader.line_num, cells))
-        except csv.Error as e:
-            raise P3Error(f"log.csv line {reader.line_num}: we can't read it ({e}); a value that starts with \" "
-                          f"must end with \"") from None
-    if not rows:
+    records = log_records(path.read_bytes())
+    if not records:
         return [], []
-    return rows[0][1], [(n, c) for n, c in rows[1:] if any(x.strip() for x in c)]
+    first = records[0][1]
+    header = header_cells(first) or ([first[0].lstrip(BOM)] + first[1:] if first else first)
+    if header in LOG_HEADERS and any(header_cells(c) == LOG_HEADER for _, c, _ in records):
+        header = LOG_HEADER  # e.g. a merge kept the old first line and the new one
+    return header, [(n, c) for n, c, _ in records[1:] if any(x.strip() for x in c) and header_cells(c) is None]
+
+
+def extra_header_lines(root):
+    """Line numbers of the header records after the first in log.csv, which a git merge can leave there."""
+    path = Path(root) / "log.csv"
+    if not path.is_file():
+        return []
+    try:
+        records = log_records(path.read_bytes())
+    except P3Error:
+        return []
+    return [n for n, c, _ in records[1:] if header_cells(c)]
 
 
 def read_log(root):
@@ -203,23 +274,48 @@ def read_log(root):
 def check_log_header(root):
     path = Path(root) / "log.csv"
     header, _ = read_log_raw(root)
-    if path.is_file() and header and header != LOG_HEADER:
+    if path.is_file() and header and header not in LOG_HEADERS:
         raise P3Error("the first line of log.csv must be exactly:\n  " + ",".join(LOG_HEADER))
 
 
 def append_log(root, row):
+    """Add a row to log.csv. A log.csv from before the providers column gets the new first line; we keep its rows
+    as they are, and read their missing providers value as empty. We also remove header lines after the first,
+    which a git merge of an old and a new log.csv can leave. All other lines stay byte for byte."""
     check_log_header(root)
     path = Path(root) / "log.csv"
     header, _ = read_log_raw(root)
     data = path.read_bytes() if header else b""
-    if data and not data.endswith(b"\n"):  # make sure the file ends with a line end before we add a row
-        data += b"\n"
+    end = "\n"
+    if data:
+        data = canonical_header(data)
+        first = log_records(data)[0][2]
+        end = first[len(first.rstrip("\r\n")):] or "\n"   # new rows get the line end of the first line
+    if data and not data.endswith((b"\n", b"\r")):  # make sure the file ends with a line end before we add a row
+        data += end.encode()
+    new = ([] if header else [LOG_HEADER]) + [[row[k] for k in LOG_HEADER]]
+    atomic_write_bytes(path, data + "".join(csv_record(cells, end) for cells in new).encode("utf-8"))
+
+
+def csv_record(cells, end):
+    """One CSV record ending in `end`. We write it with \\r\\n first, so the csv module quotes every value with \\r
+    or \\n in it on every Python version, and then put `end` in place of that last \\r\\n only."""
     out = io.StringIO()
-    w = csv.writer(out, lineterminator="\n")
-    if not header:
-        w.writerow(LOG_HEADER)
-    w.writerow([row[k] for k in LOG_HEADER])
-    atomic_write_bytes(path, data + out.getvalue().encode("utf-8"))
+    csv.writer(out, lineterminator="\r\n").writerow(cells)
+    return out.getvalue()[:-2] + end
+
+
+def canonical_header(data):
+    """log.csv bytes with the current header as the first record and no other header records. We find the records
+    with the same csv reader as read_log_raw, and every other record keeps its bytes, including its line end."""
+    records = log_records(data)
+    if not records:
+        return data
+    first = records[0][2]
+    bom = BOM if first.startswith(BOM) else ""
+    end = first[len(first.rstrip("\r\n")):] or "\n"
+    rest = "".join(raw for _, cells, raw in records[1:] if not header_cells(cells))
+    return (bom + ",".join(LOG_HEADER) + end + rest).encode("utf-8", errors="surrogateescape")
 
 
 def fmt_number(x, places):
@@ -365,6 +461,9 @@ def read_predictions(path):
         if not isinstance(line, dict) or not isinstance(line.get("id"), str) or "output" not in line:
             bad.append(n)
         elif "error" not in line:
+            line, changed = clean_line(line)
+            if changed:
+                warn(SAVED_INVALID.format(path=f"runs/{path.parent.name}/predictions.jsonl"))
             done[line["id"]] = line
     if bad:
         raise P3Error(f"runs/{path.parent.name}/predictions.jsonl has lines we can't read: "
@@ -436,7 +535,8 @@ def new_run(root, cfg, split, limit, ids, workers, label, note, lock):
     run_dir = Path(root) / "runs" / run_id
     meta = {
         "run_id": run_id, "commit": commit, "data_sha256": data_hashes(root, cfg["score"]),
-        "model": cfg["model"], "started_utc": utc_text(started), "finished_utc": None,
+        "model": model_column(cfg["models"]), "models": cfg["models"], "started_utc": utc_text(started),
+        "finished_utc": None,
         "p3_version": __version__, "partial": partial,
         "split": split, "version": label, "note": note, "cases": len(chosen),
         "case_ids": [c["id"] for c in chosen] if partial else None,
@@ -514,7 +614,8 @@ def execute(system, scorer, chosen, done, run_dir, n_workers, meta, lock):
         try:
             text = json_dumps(line)
         except ValueError:
-            line = {"id": c["id"], "output": None, "cost_usd": line.get("cost_usd", 0.0), "error": "unsaveable"}
+            line = {"id": c["id"], "output": None, "cost_usd": line.get("cost_usd", 0.0),
+                    "providers": line.get("providers", []), "error": "unsaveable"}
             text, s = json_dumps(line), {"score": 0.0, "correct": False, "error": "predict failed"}
         with write_lock:  # save each case as soon as it is done, so a crash loses at most the cases in progress
             out.write(text + "\n")
@@ -572,6 +673,13 @@ def finish(root, run_dir, meta, chosen, results, by_id, seconds):
         warn(f"{len(errors)} cases failed with an error and score 0, e.g. {e}: "
              f"{results[e].get('error') or by_id[e].get('error')}. "
              f"The messages are in runs/{meta['run_id']}/predictions.jsonl and scores.json.")
+    lines = [results[cid] for cid in order]
+    unlisted = unlisted_slugs(lines, meta.get("models"))
+    if unlisted:
+        warn(redact(f"your code called {', '.join(unlisted)} through OpenRouter, but p3.toml doesn't list "
+             f"{'it' if len(unlisted) == 1 else 'them'} with via = \"openrouter\". Add a [[models]] section for each "
+             f"model, with provider and quantization. Until you do, we report this run as a problem in "
+             f"`python -m p3 check`."))
     if not meta["partial"]:
         prev = previous_full_run(root, meta["split"], meta["version"], meta["run_id"])
         if prev:
@@ -582,11 +690,13 @@ def finish(root, run_dir, meta, chosen, results, by_id, seconds):
     return log_and_commit(root, run_dir, meta)
 
 
-def log_row(meta, scores):
+def log_row(meta, scores, lines=()):
+    """The log.csv row of a run. `lines` are the lines of its predictions.jsonl, for the providers column."""
     return {"run_id": meta["run_id"], "date_utc": meta["started_utc"], "commit": meta["commit"],
             "version": meta["version"], "split": meta["split"], "cases": str(scores["cases"]),
             "partial": "yes" if meta["partial"] else "no", "score_mean": fmt_number(scores["score_mean"], 4),
-            "cost_usd": fmt_number(scores["cost_usd"], 6), "model": meta["model"], "note": meta.get("note") or ""}
+            "cost_usd": fmt_number(scores["cost_usd"], 6), "model": meta["model"], "note": meta.get("note") or "",
+            "providers": providers_cell(lines)}
 
 
 def existing_row(root, row):
@@ -594,6 +704,8 @@ def existing_row(root, row):
     _, raw = read_log_raw(root)
     for n, cells in raw:
         if cells and cells[0] == row["run_id"]:
+            if len(cells) == len(LOG_HEADER_V1):  # a row written before the providers column
+                cells = cells + [""]
             same = len(cells) == len(LOG_HEADER) and all(cells[i] == row[k] for i, k in enumerate(LOG_HEADER))
             if not same:
                 raise P3Error(f"log.csv line {n} has a row for run {row['run_id']} that doesn't match the saved "
@@ -614,7 +726,16 @@ def log_and_commit(root, run_dir, meta):
     head_before = gitops.head(root)
     try:
         scores = read_json(run_dir / "scores.json")
-        row = log_row(meta, scores)
+        lines, problems = read_jsonl(run_dir / "predictions.jsonl")
+        if problems:
+            raise P3Error("; ".join(problems))
+        cleaned = [clean_line(line) for _, line in lines]
+        lines = [line for line, _ in cleaned]
+        if any(changed for _, changed in cleaned):  # before we write log.csv or run any guard
+            warn(SAVED_INVALID.format(path=f"runs/{run_id}/predictions.jsonl"))
+            atomic_write_bytes(run_dir / "predictions.jsonl",
+                               "".join(json_dumps(line) + "\n" for line in lines).encode("utf-8"))
+        row = log_row(meta, scores, lines)
         gitops.remove_temp_files(root)
         gitops.guard(root, gitops.pathspec(include=paths, root=root))
         if not existing_row(root, row):

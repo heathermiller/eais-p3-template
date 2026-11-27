@@ -14,10 +14,11 @@ from pathlib import Path
 from . import gitops
 from .cases import (check_manifest, is_under, load_cases, load_scorer_examples, overlap,
                     unchecked_test_labels)
-from .common import (DEFAULTS, FROZEN_SPLITS, LOG_HEADER, SPLITS, Lock, P3Error, find_root, load_config,
-                     load_dotenv, read_json, read_jsonl, require_root, say, scores_differ, set_config_values,
-                     sha256_file, utc_now, utc_text)
-from .runner import read_log_raw, safe_run_id
+from .common import (DEFAULTS, FROZEN_SPLITS, LOG_HEADER, LOG_HEADER_V1, LOG_HEADERS, SPLITS, Lock, P3Error,
+                     find_root, load_config, load_dotenv, name_problem, providers_cell, read_json, read_jsonl, redact,
+                     require_root, say, scores_differ, set_config_values, sha256_file, unlisted_slugs, utc_now,
+                     utc_text)
+from .runner import extra_header_lines, read_log_raw, safe_run_id
 
 RUN_ID = re.compile(r"^\d{8}-\d{6}-(dev|test|test2)$")
 DATE_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -150,7 +151,7 @@ def as_float(text):
     return x if math.isfinite(x) else None
 
 
-def check_runs(root, rep, reachable):
+def check_runs(root, rep, reachable, cfg=None):
     """Check log.csv and the run folders. Returns {run_id: row} for the rows we could read."""
     root = Path(root)
     if not (root / "log.csv").is_file():
@@ -160,14 +161,20 @@ def check_runs(root, rep, reachable):
     except P3Error as e:
         rep.problem(str(e))
         return {}
-    if header != LOG_HEADER:
+    if header not in LOG_HEADERS:
         rep.problem("the first line of log.csv must be exactly: " + ",".join(LOG_HEADER))
         return {}
+    extra = extra_header_lines(root)
+    if extra:
+        rep.note(f"log.csv has the header line again on line {', '.join(map(str, extra))}, e.g. after a git merge. "
+                 f"We skip it, and we remove it the next time you use `python -m p3 run`.")
     seen, logged = set(), {}
     for n, cells in raw:
         where = f"log.csv line {n}"
-        if len(cells) != len(LOG_HEADER):
-            rep.problem(f"{where}: {len(cells)} values instead of {len(LOG_HEADER)}; put a value with a comma in "
+        if len(cells) == len(LOG_HEADER_V1):  # a row from before the providers column
+            cells = cells + [""]
+        if len(cells) != len(LOG_HEADER) or (header == LOG_HEADER_V1 and cells[-1]):
+            rep.problem(f"{where}: {len(cells)} values instead of {len(header)}; put a value with a comma in "
                         f"double quotes")
             continue
         row = dict(zip(LOG_HEADER, cells))
@@ -209,7 +216,7 @@ def check_runs(root, rep, reachable):
             rep.problem(f"{where}: cost_usd must be a number, 0 or more")
         if not row["version"].strip():
             rep.problem(f"{where}: version is empty")
-        check_run_folder(root, rep, where, rid, row, sm, cost)
+        check_run_folder(root, rep, where, rid, row, sm, cost, cfg)
     runs = root / "runs"
     if runs.is_dir():
         for d in sorted(runs.iterdir()):
@@ -226,7 +233,7 @@ def check_runs(root, rep, reachable):
     return logged
 
 
-def check_run_folder(root, rep, where, rid, row, sm, cost):
+def check_run_folder(root, rep, where, rid, row, sm, cost, cfg=None):
     runs = Path(root) / "runs"
     d = runs / rid
     if not d.is_dir():
@@ -324,6 +331,41 @@ def check_run_folder(root, rep, where, rid, row, sm, cost):
     if cost is not None and abs(pred_cost - cost) > max(TOLERANCE, 0.01 * pred_cost):
         rep.problem(f"{where}: cost_usd {cost:g} differs from the sum in runs/{rid}/predictions.jsonl "
                     f"({pred_cost:.4f})")
+    check_providers(rep, where, rid, row, rows, meta, cfg)
+
+
+def provider_line_problem(line):
+    """Why the providers value of one line of predictions.jsonl is wrong, or None. It never repeats a value."""
+    calls = line.get("providers")
+    if not isinstance(calls, list) or not all(isinstance(c, dict) for c in calls):
+        return 'providers must be a list of {"slug", "provider"}'
+    for n, c in enumerate(calls, 1):
+        for k in ("slug", "provider"):
+            problem = "is missing" if k not in c else name_problem(c[k])
+            if problem:
+                return f"providers entry {n}: {k} {problem}"
+    return None
+
+
+def check_providers(rep, where, rid, row, rows, meta, cfg):
+    """The providers column against predictions.jsonl, and the OpenRouter models against p3.toml."""
+    bad = []
+    for n, line in rows:
+        problem = provider_line_problem(line) if isinstance(line, dict) and "providers" in line else None
+        if problem:
+            rep.problem(f"runs/{rid}/predictions.jsonl line {n}: {problem}")
+            bad.append(n)
+    lines = [line for n, line in rows if n not in bad]
+    expected = providers_cell(lines)
+    if not bad and row["providers"] != expected:
+        rep.problem(redact(f"{where}: providers is {row['providers']!r}, but runs/{rid}/predictions.jsonl has "
+                           f"{expected!r}"))
+    models = [m for src in (meta.get("models"), (cfg or {}).get("models")) if isinstance(src, list) for m in src]
+    unlisted = unlisted_slugs(lines, models)
+    if unlisted and cfg is not None:
+        rep.problem(redact(f"runs/{rid}/: your code called {', '.join(unlisted)} through OpenRouter, but p3.toml "
+                           f"doesn't list {'it' if len(unlisted) == 1 else 'them'} with via = \"openrouter\". Add a "
+                           f"[[models]] section for each model, with provider and quantization."))
 
 
 FAIL_GROUP = re.compile(r"^##\s+(.*?)\s*\((\d+)\s+cases?\)\s*$")
@@ -419,6 +461,8 @@ def check(quiet=False, scan_history=True):
             cfg = load_config(root)
         except P3Error as e:
             rep.problem(str(e))
+        if cfg and cfg["model"]:
+            rep.note(old_model_line(cfg["model"]))
     else:
         rep.note("p3.toml is missing, so we can't compare your test sets with their frozen hashes")
     for f in REQUIRED_FILES:
@@ -503,8 +547,8 @@ def check(quiet=False, scan_history=True):
             extra = "" if gitops.pattern_only_warns(path, pack=True) else (
                 "; `python -m p3 pack` refuses it unless you confirm with --confirm-not-live-keys that it isn't a "
                 "live key")
-            rep.note(f"{path} in commit {commit[:12]} holds text that looks like an OpenAI key (sk-...){extra}")
-    logged = check_runs(root, rep, reachable)
+            rep.note(f"{path} in commit {commit[:12]} holds text that looks like an API key (sk-...){extra}")
+    logged = check_runs(root, rep, reachable, cfg)
     check_failures(root, rep, logged)
 
     if not quiet:
@@ -515,6 +559,14 @@ def check(quiet=False, scan_history=True):
         say(f"\n{len(rep.problems)} problems, {len(rep.notes)} notes" +
             ("" if rep.problems else ". Your files are in the right format."))
     return rep
+
+
+def old_model_line(slug):
+    """The note for a p3.toml from before [[models]], with the line model = "..."."""
+    return redact(f'p3.toml has the older line model = "{slug}". We count it as one model through the course app, '
+                  f'so your runs work as before. To add a model through OpenRouter, replace that line with one '
+                  f'[[models]] section per model at the end of p3.toml, e.g.\n'
+                  f'      [[models]]\n      slug = "{slug}"\n      via = "course"')
 
 
 # ---- p3 doctor --------------------------------------------------------------------------------------------------
@@ -580,8 +632,20 @@ def doctor():
          "OPENAI_API_KEY is " + ("set" if os.environ.get("OPENAI_API_KEY") else "not set (in .env or your shell)"))
     base = os.environ.get("OPENAI_BASE_URL")
     line("ok", f"OPENAI_BASE_URL is {base}" if base else "OPENAI_BASE_URL is not set, so OpenAI's own address is used")
-    if not cfg["model"]:
-        line("note", "model is empty in p3.toml; set it to the model you call, so log.csv records it")
+    if any(m.get("via") == "openrouter" for m in cfg["models"]):
+        line("ok" if os.environ.get("OPENROUTER_API_KEY") else "note",
+             "OPENROUTER_API_KEY is " + ("set" if os.environ.get("OPENROUTER_API_KEY") else
+                                         "not set (in .env or your shell)"))
+    if cfg["model"]:
+        line("note", old_model_line(cfg["model"]))
+    elif cfg["models"]:
+        for m in cfg["models"]:
+            line("ok", redact(f"model {m['slug']}, " + (
+                "through the course app" if m["via"] == "course" else
+                f"through OpenRouter from {m['provider']} at {m['quantization']}")))
+    else:
+        line("note", "p3.toml lists no models. Add a [[models]] section for each model your system calls, so that "
+                     "we record it in log.csv.")
     if cfg["workers"] > 1:
         line("note", f"workers = {cfg['workers']}: your predict and score functions must work in parallel threads")
     ga = root / ".gitattributes"

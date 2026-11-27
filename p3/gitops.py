@@ -148,7 +148,7 @@ def pattern_only_warns(path, pack=False):
 
 
 def check_contents(root, files, confirm=False, pack=False):
-    """Raise if a file holds one of your key values (anywhere), or text like an OpenAI key (sk-...) outside the
+    """Raise if a file holds one of your key values (anywhere), or text like an API key (sk-...) outside the
     places where pattern_only_warns(path, pack) is true, unless `confirm` (pack --confirm-not-live-keys). `pack` is
     true only when p3 pack calls. Raise if .env.example has a value for a key. Returns the files with text like a
     key, for pack.json."""
@@ -165,11 +165,11 @@ def check_contents(root, files, confirm=False, pack=False):
     if fatal and not confirm:
         hint = (" If none of it is a live key, you can hand in with `python -m p3 pack --confirm-not-live-keys`; we "
                 "record that in pack.json in the zip." if pack else "")
-        raise P3Error("these files hold text that looks like an OpenAI key (sk-...):\n  " + "\n  ".join(fatal) +
+        raise P3Error("these files hold text that looks like an API key (sk-...):\n  " + "\n  ".join(fatal) +
                       "\nRemove the key from them. Keep keys only in .env, which git ignores." + hint)
     for p in pattern:
-        warn_once(f"{p} holds text that looks like an OpenAI key (sk-...). If it is a real key, delete the key at "
-                  f"OpenAI and make a new one.")
+        warn_once(f"{p} holds text that looks like an API key (sk-...). If it is a real key, delete it in your "
+                  f"OpenAI or OpenRouter account and make a new one.")
     example = root / ".env.example"
     if ".env.example" in files and example.is_file():
         filled = [n for n, v in read_env_file(example) if v and SECRET_VAR.search(n)]
@@ -293,7 +293,7 @@ def header_path(line):
 
 def history_content(root, shas):
     """(exact, pattern) as [(path, commit)] for commits in the history of `shas` that add or remove one of your key
-    values (exact) or text like an OpenAI key (pattern).
+    values (exact) or text like an API key, sk-... (pattern).
 
     We read `git log -p` once, as bytes, with binary files as text, and search it here, so the keys never go on a
     command line."""

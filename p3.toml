@@ -5,6 +5,9 @@ predict = "system/predict.py"
 
 # If your system isn't in Python, set a command instead. For each case, p3 starts the command, writes the case as
 # JSON on its standard input, and reads {"output": ..., "cost_usd": ...} as JSON from its standard output.
+# If the command calls models through OpenRouter, also write "providers" in that JSON, with one entry per call, e.g.
+# "providers": [{"slug": "qwen/qwen3.6-35b-a3b", "provider": "DeepInfra"}]. Take provider from the provider field
+# of OpenRouter's response.
 # Write the command as a list of words. (Text such as "node system/predict.js" also works; p3 splits it at spaces
 # like a shell, which can go wrong on Windows paths.)
 # command = ["node", "system/predict.js"]
@@ -12,9 +15,6 @@ predict = "system/predict.py"
 
 # The file with your score(case, output) function.
 score = "score.py"
-
-# The model your system calls, e.g. "gpt-4o-mini". p3 writes it in the model column of log.csv.
-model = ""
 
 # The version column of log.csv when you don't give --label.
 label = "simple version"
@@ -30,3 +30,21 @@ timeout_s = 600
 # Don't edit these lines by hand.
 # frozen_test_sha256 = ""
 # frozen_test2_sha256 = ""
+# freeze_history = []
+
+# The models your system calls. List every one in its own [[models]] section. We write their slugs in the model
+# column of log.csv, and we call the same models when we rerun your code. Remove the # in front of the lines you
+# use. Keep these sections at the end of this file, because every setting below a [[models]] line belongs to that
+# model.
+
+# A model through the course app. We pay, from your team budget.
+# [[models]]
+# slug = "gpt-6.2-sol"
+# via = "course"
+
+# A model through OpenRouter. Your team pays, with your own key in OPENROUTER_API_KEY.
+# [[models]]
+# slug = "qwen/qwen3.6-35b-a3b"   # the model slug from OpenRouter's model page, never a "~" alias
+# via = "openrouter"
+# provider = "deepinfra"           # the one company that runs the model for you, so we use the same one in our rerun
+# quantization = "fp8"             # the precision that company runs the model at

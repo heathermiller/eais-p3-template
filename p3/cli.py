@@ -28,9 +28,9 @@ def build_parser():
     sub.add_parser("check", help="check your files, log.csv, run folders, inputs and frozen test set")
     pk = sub.add_parser("pack", help="make submission.zip with your files and your git history")
     pk.add_argument("--confirm-not-live-keys", action="store_true",
-                    help="pack although your git history has text like an OpenAI key, which you confirm isn't a "
-                         "live key; we record this in pack.json")
-    sub.add_parser("init", help="add the template files that are missing here")
+                    help="pack although your git history has text like an API key (sk-...), which you confirm "
+                         "isn't a live key; we record this in pack.json")
+    sub.add_parser("init", help="add the files of the starter code that are missing here")
     sub.add_parser("doctor", help="check your Python, git, settings and keys")
     return p
 
