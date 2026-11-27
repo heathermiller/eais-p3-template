@@ -9,6 +9,40 @@ comparison.
 2. Copy `.env.example` to `.env`, and put your API key in it.
 3. Run `uv run python -m p3 doctor`.
 
+## Models outside OpenAI
+
+You call OpenAI models through the course app, with your own Project 3 token in `OPENAI_API_KEY`, and we pay for
+those calls from your team budget. For a model outside OpenAI, your team uses its own OpenRouter key, and your team
+pays OpenRouter, including OpenRouter's fee of 5.5% when you buy credits.
+
+1. Make one OpenRouter key just for this project, and set a credit limit on it in your OpenRouter account. We can't
+   check the limit, so please set it.
+2. Put the key in `.env` as `OPENROUTER_API_KEY=...`. Keep keys only in `.env`, and never put them in Slack, the
+   repository or Gradescope.
+3. List every model your system calls at the end of `p3.toml`. For a model through OpenRouter, give the model slug,
+   the one provider allowed and the quantization, so that we call the same provider when we rerun your code, e.g.:
+
+   ```toml
+   # Through the course app. We pay, from your team budget.
+   [[models]]
+   slug = "gpt-6.2-sol"
+   via = "course"
+
+   # Through OpenRouter. Your team pays, with your own key in OPENROUTER_API_KEY.
+   [[models]]
+   slug = "qwen/qwen3.6-35b-a3b"   # the model slug from OpenRouter's model page, never a "~" alias
+   via = "openrouter"
+   provider = "deepinfra"           # the one company that runs the model for you, so we use the same one in our rerun
+   quantization = "fp8"             # the precision that company runs the model at
+   ```
+
+   In this example, Qwen is the company that made the model, and DeepInfra is the company that runs it, at 8-bit
+   precision (fp8).
+4. In `system/predict.py`, use `openrouter.provider_settings` and `openrouter.record` from p3 on each OpenRouter
+   request, as described in the comment at the top of the file.
+
+If a key may have leaked, delete it in your OpenRouter account and make a new one.
+
 ## Commands
 
 Run these from the top folder of the repository. They need Python 3.10 or newer.

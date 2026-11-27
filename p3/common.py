@@ -10,7 +10,11 @@ import sys
 from pathlib import Path
 
 LOG_HEADER = ["run_id", "date_utc", "commit", "version", "split", "cases", "partial", "score_mean", "cost_usd",
-              "model", "note"]
+              "model", "note", "providers"]
+LOG_HEADER_V1 = LOG_HEADER[:-1]   # log.csv before the providers column; p3 run adds the column to the first line
+LOG_HEADERS = (LOG_HEADER, LOG_HEADER_V1)
+VIA = ("course", "openrouter")
+MODEL_KEYS = ("slug", "via", "provider", "quantization")
 SPLITS = ("dev", "test", "test2")
 FROZEN_SPLITS = ("test", "test2")   # frozen at Milestone 1; test2 is the optional second, harder test set
 SOURCES = ("public", "own", "generated")
@@ -26,6 +30,7 @@ DEFAULTS = {
     "setup_command": None,
     "score": "score.py",
     "model": "",
+    "models": [],
     "label": "simple version",
     "workers": 1,
     "timeout_s": 600,
@@ -42,11 +47,12 @@ class P3Error(Exception):
 # ---- messages ---------------------------------------------------------------------------------------------------
 
 def say(msg=""):
-    print(msg, flush=True)
+    """Print a message, with key values and text like a key replaced by [REDACTED]."""
+    print(redact(msg), flush=True)
 
 
 def warn(msg):
-    print(f"warning: {msg}", file=sys.stderr, flush=True)
+    print(redact(f"warning: {msg}"), file=sys.stderr, flush=True)
 
 
 # ---- time ---------------------------------------------------------------------------------------------------------
@@ -85,29 +91,50 @@ def parse_toml(text):
     """Parse the small part of TOML that p3.toml uses.
 
     We parse it ourselves because Python 3.10 has no TOML reader. Supported: comments, [section] headers,
-    and key = value with a "string", a 'string', an integer, a float, true or false, or a one-line [array] of those.
+    [[list]] headers (each starts a new table in the list), and key = value with a "string", a 'string', an integer,
+    a float, true or false, or a one-line [array] of those.
     """
     data, table = {}, None
+    lists = set()
     for n, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
+        if line.startswith("[["):
+            m = re.match(r"^\[\[\s*([A-Za-z0-9_-]+)\s*\]\]\s*(#.*)?$", line)
+            if not m:
+                raise P3Error(f"p3.toml line {n}: we can't read this [[...]] line. Write [[models]] alone on its "
+                              f"line, with nothing after it but a # comment.")
+            if m.group(1) in data and m.group(1) not in lists:
+                raise P3Error(f"p3.toml line {n}: {m.group(1)} is set twice, once as [[{m.group(1)}]]")
+            items = data.setdefault(m.group(1), [])
+            lists.add(m.group(1))
+            table = {}
+            items.append(table)
+            continue
         if line.startswith("["):
             m = re.match(r"^\[\s*([A-Za-z0-9_.-]+)\s*\]\s*(#.*)?$", line)
             if not m:
-                raise P3Error(f"p3.toml line {n}: can't read the section name in {raw!r}")
+                raise P3Error(f"p3.toml line {n}: we can't read this [...] line. Write the section name alone "
+                              f"in [ ], with nothing after it but a # comment.")
+            if m.group(1) in data or m.group(1) in lists:
+                raise P3Error(f"p3.toml line {n}: {m.group(1)} is set twice; write [{m.group(1)}] only once, and "
+                              f"not together with [[{m.group(1)}]] or {m.group(1)} = ...")
             table = data.setdefault(m.group(1), {})
             continue
         m = _KEY.match(line)
         if not m:
-            raise P3Error(f"p3.toml line {n}: expected key = value, found {raw!r}")
+            raise P3Error(f"p3.toml line {n}: we expected a setting in the form name = value")
         try:
             value, rest = _toml_value(m.group(2))
         except ValueError as e:
             raise P3Error(f"p3.toml line {n}: {e}") from None
         if rest.strip() and not rest.strip().startswith("#"):
-            raise P3Error(f"p3.toml line {n}: unexpected text after the value: {rest.strip()!r}")
-        (table if table is not None else data)[m.group(1)] = value
+            raise P3Error(f"p3.toml line {n}: there is more text after the value. Put a comment after a #.")
+        target = table if table is not None else data
+        if m.group(1) in target:
+            raise P3Error(f"p3.toml line {n}: {m.group(1)} is set twice in the same section; keep one of the lines")
+        target[m.group(1)] = value
     return data
 
 
@@ -152,7 +179,7 @@ def _toml_value(s):
     if m:
         t = m.group(0).replace("_", "")
         return (float(t) if (m.group(1) or m.group(2)) else int(t)), s[m.end():]
-    raise ValueError(f"can't read the value {s.strip()!r}; put text in double quotes")
+    raise ValueError("we can't read the value; put text in double quotes")
 
 
 def check_command_form(cfg, windows=None):
@@ -164,6 +191,9 @@ def check_command_form(cfg, windows=None):
 
 
 def load_config(root):
+    """The settings in p3.toml. We read .env first, so that we know your key values and keep them out of every
+    message."""
+    load_dotenv(root)
     path = Path(root) / "p3.toml"
     cfg = dict(DEFAULTS)
     cfg.update(parse_toml(path.read_text(encoding="utf-8")))
@@ -182,7 +212,148 @@ def load_config(root):
             raise P3Error(f'p3.toml: {key} must be a list of words, e.g. ["node", "system/predict.js"], or text, '
                           f'e.g. "node system/predict.js"')
     check_command_form(cfg)
+    cfg["models"] = config_models(cfg)
+    if cfg["model"]:  # the older line model = "...": any text worked before, so we refuse only keys
+        problems = ["model looks like an API key. Keep keys only in .env"] if looks_like_key(cfg["model"]) else []
+    else:
+        problems = model_problems(cfg["models"])
+    if problems:
+        raise P3Error("p3.toml: fix the [[models]] list:\n  " + "\n  ".join(problems))
     return cfg
+
+
+def config_models(cfg):
+    """The [[models]] list of p3.toml. An older p3.toml with only `model = "..."` counts as one model through the
+    course app, so repositories made before [[models]] keep working."""
+    models = cfg.get("models")
+    if models in (None, []) and cfg.get("model"):
+        return [{"slug": cfg["model"], "via": "course"}]
+    if not (isinstance(models, list) and all(isinstance(m, dict) for m in models)):
+        raise P3Error("p3.toml: write each model as its own [[models]] section, with slug and via")
+    if models and cfg.get("model"):
+        raise P3Error('p3.toml: list your models only under [[models]], and delete the line model = "..."')
+    return models
+
+
+NAME_MAX = 100
+NAME_TEXT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/+-]*$")
+NAME_RULE = (f"use only letters, digits, spaces and . _ - / : +, start with a letter or a digit, and keep it to "
+             f"{NAME_MAX} characters")
+
+
+def looks_like_key(value):
+    """True if `value` holds text like an API key (sk-...) or the value of one of your keys."""
+    return bool(KEY_PATTERN.search(value)) or any(v in value for v in secret_values())
+
+
+def name_problem(value):
+    """Why `value` can't be a model slug, a provider or a quantization, or None if it can. We save these values in
+    run folders and log.csv and print them, so we refuse anything like a key. The reason never repeats the value."""
+    if not isinstance(value, str):
+        return "must be text in double quotes"
+    if not value.strip():
+        return "is empty"
+    if value != value.strip():
+        return "has spaces at the start or the end; remove them"
+    if looks_like_key(value):
+        return "looks like an API key. Keep keys only in .env"
+    if len(value) > NAME_MAX or not NAME_TEXT.match(value):
+        return f"isn't a name we can use; {NAME_RULE}"
+    return None
+
+
+def model_problems(models):
+    """Messages for the [[models]] entries we can't use. They show a slug only after we have checked it."""
+    out = []
+    for i, m in enumerate(models, 1):
+        slug = m.get("slug")
+        slug_ok = isinstance(slug, str) and not slug.startswith("~") and name_problem(slug) is None
+        where = f"model {i}" + (f" ({slug})" if slug_ok else "")
+        if "model" in m:
+            out.append(f'{where}: in a [[models]] section, write the model\'s name as slug = "...", not '
+                       f'model = "..."')
+        moved = [k for k in m if k not in MODEL_KEYS and k in DEFAULTS and k != "model"]
+        if moved:
+            out.append(f"{where}: {', '.join(moved)} is below a [[models]] line, so it counts as a setting of that "
+                       f"model. Move it above the first [[models]] line.")
+        unknown = [k for k in m if k not in MODEL_KEYS and k not in DEFAULTS]
+        if unknown:
+            out.append(f"{where}: we don't know the setting {', '.join(unknown)}. Use only "
+                       f"{', '.join(MODEL_KEYS)}.")
+        if "slug" not in m and "model" not in m:
+            out.append(f"{where}: slug is missing, e.g. slug = \"qwen/qwen3.6-35b-a3b\"")
+        elif "slug" in m:
+            if isinstance(slug, str) and slug.strip().startswith("~"):
+                out.append(f"{where}: the slug starts with ~, and OpenRouter can move a ~ slug to a newer model at "
+                           f"any time. Use the model slug from the model's OpenRouter page instead.")
+            elif name_problem(slug):
+                out.append(f"{where}: slug {name_problem(slug)}")
+        via = m.get("via")
+        if via not in VIA:
+            out.append(f"{where}: via must be \"course\" (through the course app) or \"openrouter\" (with your "
+                       f"team's OpenRouter key)")
+        for k, example in (("provider", "deepinfra"), ("quantization", "fp8")):
+            if k in m and name_problem(m[k]):
+                out.append(f"{where}: {k} {name_problem(m[k])}")
+            elif k not in m and via == "openrouter":
+                out.append(f"{where}: add {k}, e.g. {k} = \"{example}\", so that we call the same company "
+                           f"at the same precision when we rerun your code")
+    slugs = [m.get("slug") for m in models if isinstance(m.get("slug"), str) and name_problem(m["slug"]) is None]
+    for s in sorted({s for s in slugs if slugs.count(s) > 1}):
+        out.append(f"{s} is listed more than once; list each model once")
+    return out
+
+
+INVALID = "invalid"   # what we save in place of a slug or provider that we can't save
+
+
+def clean_calls(calls):
+    """(calls, changed): saved OpenRouter calls under the same rules as live ones. A slug or a provider that isn't a
+    plain name, or that looks like a key, becomes "invalid"; an entry that isn't an object becomes an entry with
+    both "invalid"; a providers value that isn't a list becomes []. We use this on every providers value we read
+    back from a file, before we build or write anything from it."""
+    if not isinstance(calls, list):
+        return [], True
+    out, changed = [], False
+    for c in calls:
+        c = c if isinstance(c, dict) else {}
+        entry = {k: c.get(k) if name_problem(c.get(k)) is None else INVALID for k in ("slug", "provider")}
+        changed = changed or entry != c
+        out.append(entry)
+    return out, changed
+
+
+def clean_line(line):
+    """(line, changed): a line of predictions.jsonl with its providers value cleaned by clean_calls."""
+    if not isinstance(line, dict) or "providers" not in line:
+        return line, False
+    calls, changed = clean_calls(line["providers"])
+    return (dict(line, providers=calls), True) if changed else (line, False)
+
+
+def call_list(line):
+    """The OpenRouter calls in one line of predictions.jsonl: [(slug, provider)], cleaned by clean_calls. Lines
+    from before p3 saved providers have none."""
+    if not isinstance(line, dict) or "providers" not in line:
+        return []
+    return [(c["slug"], c["provider"]) for c in clean_calls(line["providers"])[0]]
+
+
+def providers_cell(lines):
+    """The providers column of log.csv: the different "slug@provider" pairs in the lines of predictions.jsonl,
+    sorted and separated by ";", or empty if the run made no OpenRouter calls."""
+    return ";".join(sorted({f"{s}@{p}" for line in lines for s, p in call_list(line)}))
+
+
+def unlisted_slugs(lines, models):
+    """The slugs called through OpenRouter in `lines` that `models` doesn't list with via = "openrouter"."""
+    listed = {m.get("slug") for m in (models or []) if isinstance(m, dict) and m.get("via") == "openrouter"}
+    return sorted({s for line in lines for s, _ in call_list(line)} - listed - {INVALID})
+
+
+def model_column(models):
+    """The model column of log.csv: the slugs of all models, separated by ";"."""
+    return ";".join(m["slug"] for m in models)
 
 
 def toml_value(value):
@@ -236,7 +407,18 @@ def atomic_write_text(path, text):
 
 # ---- keys -------------------------------------------------------------------------------------------------------
 
-KEY_PATTERN = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}")
+# Text like an API key, in three parts:
+# 1. An OpenRouter key anywhere, even right after a letter or a hyphen: sk-or-v<n>- and the 64 hexadecimal
+#    characters that OpenRouter documents (https://openrouter.ai/docs/api/reference/authentication).
+# 2. An OpenAI project, service account or admin key anywhere: sk-proj-, sk-svcacct- or sk-admin- and 40 or more
+#    key characters with at least one digit and one capital letter, so words like "risk-proj-management-overview"
+#    don't count. (These OpenAI keys are much longer and mix capitals, small letters and digits; from memory.)
+# 3. Any other sk-... with 20 or more key characters, only if no letter, digit, _ or - comes right before it, so
+#    names like "task-...", "disk-..." or "report_sk-slovak-..." don't count.
+KEY_PATTERN = re.compile(r"sk-or-v\d+-[0-9a-fA-F]{64}"
+                         r"|sk-(?:proj|svcacct|admin)-(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Z])"
+                         r"[A-Za-z0-9_-]{40,}"
+                         r"|(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}")
 KEY_PATTERN_BYTES = re.compile(KEY_PATTERN.pattern.encode())
 
 
@@ -261,7 +443,8 @@ def secret_values():
 
 
 def redact(text):
-    """Text with secret values from the environment and anything like an OpenAI key replaced by [REDACTED]."""
+    """Text with secret values from the environment and anything like an API key (sk-...) replaced by [REDACTED].
+    OpenAI keys and OpenRouter keys (sk-or-v1-...) both start with sk-."""
     text = str(text)
     for v in secret_values():
         text = text.replace(v, "[REDACTED]")

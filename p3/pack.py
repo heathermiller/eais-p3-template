@@ -21,8 +21,8 @@ PACK_INFO = "pack.json"
 REWRITE_NOTE = ("Rewriting your git history would change the commits in log.csv, so ask the course staff before you "
                 "do that.")
 HISTORY_FIX = ("First, if a key is in there, revoke it at the provider (for OpenAI, at "
-               "https://platform.openai.com/api-keys) and make a new one; then the old key is useless to anyone. " +
-               REWRITE_NOTE)
+               "https://platform.openai.com/api-keys, and for OpenRouter, at https://openrouter.ai/keys) and make a "
+               "new one; then the old key is useless to anyone. " + REWRITE_NOTE)
 
 
 def has_link_ancestor(root, rel):
@@ -46,9 +46,9 @@ def pack(confirm_not_live_keys=False):
 
 
 def history_check(root, shas, confirm):
-    """Raise if the history of `shas` has key files, large files or one of your keys, or text like an OpenAI key
-    outside runs/ and data/inputs/ that you haven't confirmed (the cases and scorer examples count too). Returns the
-    key-like hits, for pack.json."""
+    """Raise if the history of `shas` has key files, large files or one of your keys, or text like an API key
+    (sk-...) outside runs/ and data/inputs/ that you haven't confirmed (the cases and scorer examples count too).
+    Returns the key-like hits, for pack.json."""
     hist = list(gitops.history_problems(root, shas))
     exact, pattern = gitops.history_content(root, shas)
     hist += [(path, commit, "holds one of your keys") for path, commit in exact]
@@ -58,10 +58,10 @@ def history_check(root, shas, confirm):
                       "\n" + HISTORY_FIX)
     outside = [(p, c) for p, c in pattern if not gitops.pattern_only_warns(p, pack=True)]
     for path, commit in pattern:
-        gitops.warn_once(f"{path} in commit {commit[:12]} holds text that looks like an OpenAI key (sk-...).")
+        gitops.warn_once(f"{path} in commit {commit[:12]} holds text that looks like an API key (sk-...).")
     if outside and not confirm:
         lines = [f"{path} in commit {commit[:12]}" for path, commit in outside]
-        raise P3Error("your git history has text that looks like an OpenAI key (sk-...) in:\n  " + "\n  ".join(lines) +
+        raise P3Error("your git history has text that looks like an API key (sk-...) in:\n  " + "\n  ".join(lines) +
                       "\nIf any of it is a real key, revoke it at the provider first. " + REWRITE_NOTE +
                       "\nIf none of it is a live key, run `python -m p3 pack --confirm-not-live-keys`; we record "
                       "that in pack.json in the zip.")
@@ -179,6 +179,6 @@ def init():
     if created:
         say("added:\n  " + "\n  ".join(created))
     else:
-        say("all template files are here already; nothing to add")
+        say("all files of the starter code are here already; nothing to add")
     say("Next: copy .env.example to .env and add your key, then run `python -m p3 doctor`.")
     return 0
