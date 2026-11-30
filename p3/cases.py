@@ -1,170 +1,206 @@
-"""The data files: cases, the inputs manifest and the scorer examples."""
-import re
+"""Your cases in data/dev.jsonl, data/test.jsonl and data/test2.jsonl, and the examples in scorer_examples.jsonl.
+
+Only four mistakes end a run: a case with no id, input or expected; an id used twice in one file; a line that isn't
+valid JSON; and (in git) a key in a file we would commit. Everything else is a warning.
+"""
+import json
 from pathlib import Path
 
-from .common import (CASE_KEYS, LABEL_CHECKED, MANIFEST_KEYS, SOURCES, P3Error, canonical, read_jsonl,
-                     sha256_raw)
+from .common import (SCORER_EXAMPLES, SPLITS, P3Error, canonical, join_words, json_loads, lines_of, plural, say,
+                     some_ids)
 
-DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
-HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
-URL = re.compile(r"^https?://\S+$")
-
-
-def is_under(path, folder):
-    """True if `path`, with links resolved, is inside `folder`."""
-    try:
-        Path(path).resolve().relative_to(Path(folder).resolve())
-        return True
-    except (ValueError, OSError):
-        return False
+REQUIRED = ("id", "input", "expected")
+SOURCES = {"public": "public", "own": "your own", "generated": "generated"}
+CHECKED = ("ok", "fixed")
 
 
-def load_cases(path):
-    """(cases, problems) for data/dev.jsonl or data/test.jsonl. Each problem names the file and line."""
-    path = Path(path)
-    name = f"data/{path.name}"
+def read_case_file(root, split):
+    """(cases, problems) for data/<split>.jsonl; cases is None if the file isn't there. Each case gets "_line"."""
+    name = f"data/{split}.jsonl"
+    path = Path(root) / name
     if not path.is_file():
-        return [], [f"{name} is missing"]
-    rows, problems = read_jsonl(path)
-    cases, seen = [], {}
-    for n, case in rows:
-        where = f"{name} line {n}"
-        if not isinstance(case, dict):
-            problems.append(f"{where}: each line must be a JSON object")
+        return None, []
+    try:
+        text = path.read_bytes().decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return [], [f"Problem in {name}: we can't read the file as UTF-8 text. Save it as UTF-8, then run again."]
+    cases, problems, first_line = [], [], {}
+    for n, line in enumerate(lines_of(text), 1):
+        if not line.strip():
             continue
-        missing = [k for k in CASE_KEYS if k not in case]
+        try:
+            case = json_loads(line)
+        except json.JSONDecodeError as e:
+            problems.append(f"Problem in {name}, line {n}: we can't read this line as JSON ({e.msg} at column "
+                            f"{e.colno}).")
+            continue
+        except ValueError as e:
+            problems.append(f"Problem in {name}, line {n}: we can't read this line as JSON ({e}).")
+            continue
+        if not isinstance(case, dict):
+            problems.append(f'Problem in {name}, line {n}: the line isn\'t a case. Write each case as one JSON object '
+                            f'with "id", "input" and "expected", or delete the line.')
+            continue
+        missing = [k for k in REQUIRED if k not in case or (k == "id" and case[k] in (None, ""))]
         if missing:
-            problems.append(f"{where}: missing {', '.join(missing)}")
+            fields = " or ".join(f'"{k}"' for k in missing)
+            problems.append(f"Problem in {name}, line {n}: the case has no {fields}. Add it, or delete the line.")
             continue
         cid = case["id"]
-        if not isinstance(cid, str) or not cid.strip():
-            problems.append(f"{where}: id must be non-empty text, e.g. \"dev-001\"")
+        if not isinstance(cid, (str, int)) or isinstance(cid, bool):
+            problems.append(f'Problem in {name}, line {n}: the "id" must be text, e.g. "{split}-001".')
             continue
-        if case["source"] not in SOURCES:
-            problems.append(f"{where}: source is {case['source']!r}; use one of {', '.join(SOURCES)}")
-        if case["label_checked"] not in LABEL_CHECKED:
-            problems.append(f"{where}: label_checked is {case['label_checked']!r}; use one of "
-                            f"{', '.join(LABEL_CHECKED)}")
-        if cid in seen:
-            problems.append(f"{where}: id {cid!r} is also on line {seen[cid]}")
+        if cid in first_line:
+            problems.append(f"Problem: the id {cid} is used twice, in {name} lines {first_line[cid]} and {n}. Give "
+                            f"each case its own id.")
             continue
-        seen[cid] = n
-        cases.append(case)
+        first_line[cid] = n
+        cases.append(dict(case, _line=n))
     return cases, problems
 
 
-def overlap(a, b, name_a="dev", name_b="test"):
-    """Problems for cases that are in both sets: the same id, or the same input."""
-    problems = []
-    a_ids = {c["id"] for c in a}
-    for c in b:
-        if c["id"] in a_ids:
-            problems.append(f"id {c['id']!r} is in both data/{name_a}.jsonl and data/{name_b}.jsonl")
-    a_inputs = {}
-    for c in a:
-        a_inputs.setdefault(canonical(c["input"]), c["id"])
-    for c in b:
-        other = a_inputs.get(canonical(c["input"]))
-        if other is not None and other != c["id"]:
-            problems.append(f"{name_b} case {c['id']!r} has the same input as {name_a} case {other!r}")
-    return problems
+def without_line(case):
+    return {k: v for k, v in case.items() if k != "_line"}
 
 
-def check_manifest(root):
-    """(problems, notes) for data/manifest.jsonl and the files it lists.
+def summary(name, cases):
+    """The count line of one case file, and its warnings."""
+    def source(c):
+        v = c.get("source")
+        return v if isinstance(v, str) or v is None else repr(v)
 
-    A listed file that is here must match its hash. A listed file that isn't here (a large file kept out of Git)
-    is a note, not a problem. A file in data/inputs/ that the manifest doesn't list is a problem.
-    """
-    root = Path(root)
-    path = root / "data" / "manifest.jsonl"
-    if not path.is_file():
-        return ["data/manifest.jsonl is missing"], []
-    rows, problems = read_jsonl(path)
-    notes, listed = [], set()
-    for n, item in rows:
-        where = f"data/manifest.jsonl line {n}"
-        if not isinstance(item, dict):
-            problems.append(f"{where}: each line must be a JSON object")
-            continue
-        missing = [k for k in MANIFEST_KEYS if k not in item]
-        if missing:
-            problems.append(f"{where}: missing {', '.join(missing)}")
-            continue
-        rel = str(item["path"]).replace("\\", "/")
-        f = root / rel
-        if rel.startswith("/") or ".." in rel.split("/") or not rel.startswith("data/inputs/") or \
-                not is_under(f, root / "data" / "inputs"):
-            problems.append(f"{where}: path must be a file in data/inputs/, e.g. data/inputs/docs.zip")
-            continue
-        if not isinstance(item["sha256"], str) or not HEX64.match(item["sha256"]):
-            problems.append(f"{where}: sha256 must be 64 hex characters")
-            continue
-        if not DATE.match(str(item["date"])):
-            problems.append(f"{where}: date must start with YYYY-MM-DD")
-        listed.add(rel)
-        if not f.is_file():
-            if URL.match(str(item["origin"])):
-                notes.append(f"{rel} isn't here; it is listed in the manifest with origin {item['origin']}")
-            else:
-                problems.append(f"{rel} isn't here, so its origin must be a URL where we can download it")
-        elif sha256_raw(f) != item["sha256"].lower():
-            problems.append(f"{rel} doesn't match its sha256 in data/manifest.jsonl; it changed after you saved it")
-    inputs = root / "data" / "inputs"
-    if inputs.is_dir():
-        for f in sorted(inputs.rglob("*")):
-            rel = f.relative_to(root).as_posix()
-            if f.is_file() and f.name != ".gitkeep" and rel not in listed and not f.name.startswith("."):
-                problems.append(f"{rel} is in data/inputs/ but not in data/manifest.jsonl")
-    return problems, notes
+    counts = {key: sum(1 for c in cases if source(c) == key) for key in SOURCES}
+    parts = [f"{counts[k]:,} {label}" for k, label in SOURCES.items() if counts[k]]
+    no_source = [c["id"] for c in cases if source(c) is None]
+    odd_source = [c["id"] for c in cases if source(c) is not None and source(c) not in SOURCES]
+    line = f"{name}: {plural(len(cases), 'case')}" + (f", {join_words(parts)}" if parts else "")
+    warnings = []
+    if no_source:
+        warnings.append(f'{plural(len(no_source), "case")} in {name} {"has" if len(no_source) == 1 else "have"} no '
+                        f'"source": {some_ids(no_source, 3)}. Add "source": "public", "own" or "generated", so that '
+                        f'we can count the cases your team wrote.')
+    if odd_source:
+        warnings.append(f'{plural(len(odd_source), "case")} in {name} {"has" if len(odd_source) == 1 else "have"} a '
+                        f'source other than "public", "own" or "generated": {some_ids(odd_source, 3)}.')
+    return line, warnings
 
 
-def load_scorer_examples(root, cases_by_id):
-    """(examples, problems) for scorer_examples.jsonl.
-
-    One line per output: {"id": <the id of a case in data/dev.jsonl>, "output": <the output>,
-    "expected_score": 0..1}. An expected score of 1 marks a right output; below 1, an almost right one.
-    """
-    path = Path(root) / "scorer_examples.jsonl"
-    if not path.is_file():
-        return [], ["scorer_examples.jsonl is missing"]
-    rows, problems = read_jsonl(path)
-    examples = []
-    for n, ex in rows:
-        where = f"scorer_examples.jsonl line {n}"
-        if not isinstance(ex, dict):
-            problems.append(f"{where}: each line must be a JSON object")
-            continue
-        missing = [k for k in ("id", "output", "expected_score") if k not in ex]
-        if missing:
-            problems.append(f"{where}: missing {', '.join(missing)}")
-            continue
-        if not isinstance(ex["id"], str) or ex["id"] not in cases_by_id:
-            problems.append(f"{where}: id {ex['id']!r} isn't a case in data/dev.jsonl")
-            continue
-        es = ex["expected_score"]
-        if isinstance(es, bool) or not isinstance(es, (int, float)) or not 0 <= es <= 1:
-            problems.append(f"{where}: expected_score must be a number from 0 to 1")
-            continue
-        examples.append({"line": n, "id": ex["id"], "case": cases_by_id[ex["id"]], "output": ex["output"],
-                         "expected_score": float(es)})
-    return examples, problems
-
-
-def unchecked_test_labels(cases, split):
-    """Problems for test cases whose correct answer nobody has read yet."""
-    bad = [c["id"] for c in cases if c.get("label_checked") == "no"]
+def unchecked(split, cases):
+    bad = [c for c in cases if not isinstance(c.get("label_checked"), str) or c["label_checked"] not in CHECKED]
     if not bad:
         return []
-    shown = ", ".join(bad[:10]) + (f" and {len(bad) - 10} more" if len(bad) > 10 else "")
-    return [f"data/{split}.jsonl: {len(bad)} cases have label_checked \"no\" ({shown}). Read each correct "
-            f"answer and set ok or fixed, or drop the case."]
+    why = "label_checked missing" if all("label_checked" not in c for c in bad) else \
+        'label_checked isn\'t "ok" or "fixed"'
+    what = plural(len(bad), "test answer") if split == "test" else \
+        f"{plural(len(bad), 'answer')} in data/{split}.jsonl"
+    return [f"you haven't checked {what} by hand yet ({why}): {some_ids([c['id'] for c in bad], 2)}."]
 
 
-def require_cases(root, split):
-    cases, problems = load_cases(Path(root) / "data" / f"{split}.jsonl")
+def overlaps(sets, most=5):
+    """Warnings for cases that are in two of the sets, with the same id or the same input."""
+    out = []
+    names = list(sets)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            ids_a = {c["id"] for c in sets[a]}
+            inputs_a = {}
+            for c in sets[a]:
+                inputs_a.setdefault(canonical(c["input"]), c["id"])
+            for c in sets[b]:
+                if c["id"] in ids_a:
+                    out.append(f"the id {c['id']} is in both data/{a}.jsonl and data/{b}.jsonl. Remove it from one "
+                               f"of the two sets.")
+                elif canonical(c["input"]) in inputs_a:
+                    out.append(f"{c['id']} has the same input as {inputs_a[canonical(c['input'])]}. Remove it from "
+                               f"one of the two sets.")
+    if len(out) > most:
+        out = out[:most] + [f"{len(out) - most:,} more cases are in two sets, with the same id or the same input."]
+    return out
+
+
+def read_all(root, split):
+    """Read every case file, print the Cases section, and return the cases of `split`. Raises P3Error for the
+    mistakes that end a run."""
+    sets, problems = {}, []
+    for s in SPLITS:
+        cases, p = read_case_file(root, s)
+        problems += p
+        if cases is not None:
+            sets[s] = cases
     if problems:
-        raise P3Error("fix these problems in your cases first:\n  " + "\n  ".join(problems))
-    if not cases:
-        raise P3Error(f"data/{split}.jsonl has no cases yet")
-    return cases
+        shown = problems[:10]
+        if len(problems) > 10:
+            shown.append(f"... and {len(problems) - 10} more problems like these.")
+        raise P3Error("\n".join(shown))
+    if not sets.get(split):
+        what = "is missing" if split not in sets else "has no cases yet"
+        raise P3Error(f"Problem: data/{split}.jsonl {what}. Write your cases in it, one JSON object per line with "
+                      f'"id", "input" and "expected", then run again.')
+    say("Cases")
+    warnings = []
+    for s in SPLITS:
+        if s not in sets:
+            if s != "test2":
+                warnings.append(f"data/{s}.jsonl is missing.")
+            continue
+        line, w = summary(f"data/{s}.jsonl", sets[s])
+        say("  " + line)
+        warnings += w
+        if s != "dev":
+            warnings += unchecked(s, sets[s])
+    warnings += overlaps(sets)
+    for w in warnings:
+        say("  Warning: " + w)
+    return [without_line(c) for c in sets[split]], {c["id"]: without_line(c) for c in sets.get("dev", [])}
+
+
+def check_scorer_examples(root, dev_by_id, scorer):
+    """Run score.py on each line of scorer_examples.jsonl and print the Scorer examples section. Only warnings."""
+    say("Scorer examples")
+    path = Path(root) / SCORER_EXAMPLES
+    warnings, examples = [], []
+    if path.is_file():
+        for n, line in enumerate(lines_of(path.read_bytes().decode("utf-8-sig", errors="replace")), 1):
+            if not line.strip():
+                continue
+            try:
+                ex = json_loads(line)
+            except ValueError:
+                warnings.append(f"we can't read line {n} of {SCORER_EXAMPLES} as JSON.")
+                continue
+            if not isinstance(ex, dict) or any(k not in ex for k in ("id", "output", "expected_score")):
+                warnings.append(f'line {n} of {SCORER_EXAMPLES} needs "id", "output" and "expected_score".')
+                continue
+            es = ex["expected_score"]
+            if isinstance(es, bool) or not isinstance(es, (int, float)) or not 0 <= es <= 1:
+                warnings.append(f"line {n} of {SCORER_EXAMPLES}: expected_score must be a number from 0 to 1.")
+                continue
+            if not isinstance(ex["id"], (str, int)) or ex["id"] not in dev_by_id:
+                warnings.append(f"line {n} of {SCORER_EXAMPLES}: {ex['id']} isn't a case in data/dev.jsonl.")
+                continue
+            examples.append(ex)
+    if not examples:
+        warnings.append(f"{SCORER_EXAMPLES} has no examples yet. Add a right output and an almost right output for "
+                        f"one dev case.")
+    mismatches = 0
+    for ex in examples:
+        expected = ex["expected_score"]
+        kind = "right output" if expected == 1 else "almost right output"
+        try:
+            got = scorer.score(dev_by_id[ex["id"]], ex["output"])
+        except Exception as e:  # the team's code
+            warnings.append(f"for {ex['id']}, score.py raised an error on the {kind}: {type(e).__name__}: {e}")
+            mismatches += 1
+            continue
+        if got["score"] != expected:
+            warnings.append(f"for {ex['id']}, you expected {expected:g} for the {kind}, but score.py gave "
+                            f"{got['score']}.")
+            mismatches += 1
+        elif got["correct"] != (expected == 1):
+            warnings.append(f"for {ex['id']}, score.py marked the {kind} as "
+                            f"{'correct' if got['correct'] else 'not correct'}.")
+            mismatches += 1
+    if examples and not mismatches:
+        say(f"  {plural(len(examples), 'example')}, and score.py gave the score you expected for each.")
+    for w in warnings:
+        say("  Warning: " + w)
