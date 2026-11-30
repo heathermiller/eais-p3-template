@@ -1,0 +1,16 @@
+# Lets a team install p3 into its own repository, e.g.
+#   uv add git+https://github.com/heathermiller/eais-p3-template#subdirectory=p3
+# This file isn't needed when you copy the p3/ folder instead.
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eais-p3"
+version = "0.2.0"
+description = "The Project 3 tool for Engineering AI Systems (USI, Fall 2026)"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+packages = ["p3"]
+package-dir = {"p3" = "."}

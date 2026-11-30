@@ -4,20 +4,15 @@
 !.env.example
 .envrc
 *.env
-secrets.toml
 
 # Large saved inputs. Keep files over about 50 MB here, and list each one in data/manifest.jsonl
-# with its sha256 and a URL where we can download it.
+# with a URL where we can download it.
 data/inputs/large/
 
-# Python and the tool's output
+# Python, and the zip that p3 pack writes
 __pycache__/
 *.pyc
 .venv/
 venv/
 submission.zip
-history.bundle
-.submission-*.zip.part
-# Temporary files p3 writes before it moves them into place
-.*.p3-*.tmp
-runs/.p3.lock
+submission.zip.part

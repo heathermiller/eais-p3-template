@@ -1,23 +1,25 @@
-"""Your system. p3 calls setup() once at the start of each run, then predict(case) once per case.
+"""Your system. p3 calls setup() once at the start of each run, then predict(case) once for each case.
 
 `case` holds only the id and the input of one line of your data files, e.g. {"id": "dev-001", "input": {...}}.
+Return {"output": your output, "cost_usd": the cost of all model calls for this case in US dollars}.
 
 Read your key from the OPENAI_API_KEY environment variable, and the API address from OPENAI_BASE_URL if it is set,
-so that we can rerun your code with our own key. If you set workers above 1 in p3.toml, p3 calls predict from several
-threads at the same time, so your code must be safe to run that way.
+so that we can rerun your code with our own key. p3 reads both from your .env file.
 
-For a model through OpenRouter, read your team's key from OPENROUTER_API_KEY and send the requests to
-https://openrouter.ai/api/v1. List the model in p3.toml, and use the p3 helper on each request, e.g.:
+If you run with --workers above 1, p3 calls predict from several threads at the same time, so your code must be
+safe to call that way.
 
-    from p3 import openrouter
-    response = client.chat.completions.create(model=SLUG, messages=messages,
-                                              extra_body=openrouter.provider_settings(SLUG))
-    openrouter.record(SLUG, response)
+For a model outside OpenAI, read your team's key from OPENROUTER_API_KEY, send the requests to
+https://openrouter.ai/api/v1, and name one provider with fallbacks off on every request, e.g.:
 
-With provider_settings(SLUG), OpenRouter uses only the company and the precision that you listed for SLUG in
-p3.toml. With record(SLUG, response), we save the company that answered, for the providers column of log.csv.
-If predict starts threads of its own, call openrouter.wrap() inside predict on the function for each thread, e.g.
-threading.Thread(target=openrouter.wrap(ask)), so that we save its calls with this case.
+    client.chat.completions.create(
+        model="qwen/qwen3.6-35b-a3b",
+        messages=messages,
+        extra_body={"provider": {"only": ["deepinfra"], "allow_fallbacks": False, "quantizations": ["fp8"]}},
+    )
+
+With that setting, our rerun of your code goes to the same provider at the same precision as your runs. Use the model
+name from the model's OpenRouter page, never a name that starts with "~". p3 doesn't check this setting.
 """
 
 

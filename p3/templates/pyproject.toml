@@ -1,7 +1,0 @@
-[project]
-name = "p3-team-project"
-version = "0.1.0"
-description = "Our Project 3 system for Engineering AI Systems"
-requires-python = ">=3.10"
-# Add your packages with `uv add <package>`, which also updates uv.lock. Commit both files.
-dependencies = []

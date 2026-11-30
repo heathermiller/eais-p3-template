@@ -1,7 +1,0 @@
-# When two teammates add rows to log.csv on different branches, git keeps both rows.
-log.csv merge=union
-# The same line ends on every computer, so the hash of each data file is the same everywhere.
-*.jsonl text eol=lf
-log.csv text eol=lf
-# Saved inputs stay byte for byte as you saved them, so they match the sha256 in data/manifest.jsonl.
-data/inputs/** -text
