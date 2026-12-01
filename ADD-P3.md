@@ -4,6 +4,37 @@ If your team already has a repository with your data and your evaluation code, y
 You don't need to make a new repository from our template. Follow the steps below in the top folder of your
 project, which is the folder where you will run p3.
 
+## What p3 does for you
+
+Without p3, you would write your own code to run your system on every case, score each answer, keep a log of every
+run, and zip your repository for Gradescope. With p3, you write two functions, `predict` and `score`, and you use two
+commands for everything else.
+
+When you run `python -m p3 run`, you save yourself this work:
+
+1. You don't write a loop to run and score your cases. p3 calls your `predict` and `score` on each case and prints
+   the mean score and the cost. When one case raises an error, that case scores 0, and the other cases still run.
+2. You can read every failure in one file. Each line of `runs/<run id>/predictions.jsonl` has the case's input, the
+   correct answer, your output, the score and the cost, so you can group your failures for Milestone 2 without
+   matching case ids across files.
+3. You don't keep the experiment log by hand. p3 adds one line per run to `log.csv`, the experiment log that we ask
+   for on the Project 3 page. p3 commits your code before each run, so each line has the commit of the code you ran.
+4. You can see which cases changed between two runs. When you run the same cases twice, you get the ids of the cases
+   that scored differently, which is the count we ask for in Milestone 2.
+5. You hear about mistakes in your cases before you spend money on model calls. Before the first case runs, you get a
+   warning for problems such as a case that is in both your dev and test sets, or a scorer example that scored
+   differently from what you expected.
+6. You can add your own metrics for the whole run, e.g. micro-F1. If you write `extra_metrics(results)` in `score.py`,
+   p3 prints the metrics that `extra_metrics` returns under the mean score and saves them in
+   `runs/<run id>/extra_metrics.json`.
+
+When you run `python -m p3 pack`, you get `submission.zip` with your last commit and nothing else. Your `.env` with
+your key and your `.venv/` folder stay out of the zip. If your upload would have 256 or more files, you get a
+warning, because Gradescope refuses uploads of that size.
+
+We grade with the same records. Every team's runs and log are in the same format, so we can rerun your code with our
+own key and compare our scores with the scores in your log.
+
 ## 1. Add p3
 
 You can add p3 in one of two ways.
@@ -104,26 +135,38 @@ def score(case, output):
     return {"score": 1.0 if correct else 0.0, "correct": correct}
 ```
 
-## 4. Run
+If you want other metrics for the whole run, e.g. micro-F1, you can also write `extra_metrics(results)` in `score.py`.
+The argument `results` is a list with one dictionary per case in the run. Each dictionary has the same fields as that
+case's line in `predictions.jsonl`, including any other fields that your `score` function returned, e.g. `tp`, `fp` and
+`fn`. Return a dictionary with one entry per metric. The key is the name you choose for the metric, and the value is its
+number, e.g. `{"micro_f1": 0.68}`. p3 prints each entry under the mean score and saves the dictionary in
+`runs/<run id>/extra_metrics.json`. p3 commits that file with the run. You can find an example in
+[README.md](README.md).
 
-Commit your work, then run 20 dev cases:
+## 4. Run your cases
+
+Commit your work, then run your system on 20 dev cases:
 
 ```
 uv run python -m p3 run --split dev --limit 20 --label "plain request"
 ```
 
-p3 commits your code first, so the commit in `log.csv` is the code you ran. It then runs and scores each case, saves
-the run in `runs/<run id>/predictions.jsonl`, adds a line to `log.csv`, and commits both.
+Before the first case runs, p3 commits your code, so you can always find the code behind each line of `log.csv`.
+After the last case, p3 adds these to your repository and commits them:
 
-If you already keep `log.csv` by hand, keep it, and make sure that its first line is exactly
+- `runs/<run id>/predictions.jsonl`, with one line per case: the input, the correct answer, your output, the score
+  and the cost;
+- one new line in `log.csv`, with the date, the commit, your label, the mean score and the cost;
+- `runs/<run id>/extra_metrics.json`, if you wrote `extra_metrics` in `score.py`.
+
+If you already keep `log.csv` by hand, you can keep your file. Change its first line to exactly
 
 ```
 date,commit,label,split,cases,partial,mean_score,correct,cost_usd,note
 ```
 
-p3 adds its lines below yours, and it keeps your lines as they are. Your own lines have no run folder in `runs/`, so
-p3 doesn't compare new runs with them. If your `log.csv` has a different first line, p3 ends the run with a message,
-and you can either change the first line to the one above or rename your file, e.g. to `log-old.csv`.
+and p3 adds its lines below yours. Your own lines have no run folder in `runs/`, so p3 skips them when it compares
+runs. If you'd rather not change your file, rename it, e.g. to `log-old.csv`, and p3 starts a new `log.csv`.
 
 ## 5. Pack
 

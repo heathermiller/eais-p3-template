@@ -6,6 +6,37 @@ Or you can add p3 to the repository your team already has, and [ADD-P3.md](ADD-P
 When you start from this template, replace this README with your own. Keep the setup steps, and write the one
 command we should run to rerun your comparison.
 
+## What p3 does for you
+
+Without p3, you would write your own code to run your system on every case, score each answer, keep a log of every
+run, and zip your repository for Gradescope. With p3, you write two functions, `predict` and `score`, and you use two
+commands for everything else.
+
+When you run `python -m p3 run`, you save yourself this work:
+
+1. You don't write a loop to run and score your cases. p3 calls your `predict` and `score` on each case and prints
+   the mean score and the cost. When one case raises an error, that case scores 0, and the other cases still run.
+2. You can read every failure in one file. Each line of `runs/<run id>/predictions.jsonl` has the case's input, the
+   correct answer, your output, the score and the cost, so you can group your failures for Milestone 2 without
+   matching case ids across files.
+3. You don't keep the experiment log by hand. p3 adds one line per run to `log.csv`, the experiment log that we ask
+   for on the Project 3 page. p3 commits your code before each run, so each line has the commit of the code you ran.
+4. You can see which cases changed between two runs. When you run the same cases twice, you get the ids of the cases
+   that scored differently, which is the count we ask for in Milestone 2.
+5. You hear about mistakes in your cases before you spend money on model calls. Before the first case runs, you get a
+   warning for problems such as a case that is in both your dev and test sets, or a scorer example that scored
+   differently from what you expected.
+6. You can add your own metrics for the whole run, e.g. micro-F1. If you write `extra_metrics(results)` in `score.py`,
+   p3 prints the metrics that `extra_metrics` returns under the mean score and saves them in
+   `runs/<run id>/extra_metrics.json`.
+
+When you run `python -m p3 pack`, you get `submission.zip` with your last commit and nothing else. Your `.env` with
+your key and your `.venv/` folder stay out of the zip. If your upload would have 256 or more files, you get a
+warning, because Gradescope refuses uploads of that size.
+
+We grade with the same records. Every team's runs and log are in the same format, so we can rerun your code with our
+own key and compare our scores with the scores in your log.
+
 ## Setup
 
 1. Install [uv](https://docs.astral.sh/uv/) and git, and run `uv sync`.
@@ -17,7 +48,7 @@ command we should run to rerun your comparison.
 | File | What goes in it |
 |---|---|
 | `system/predict.py` | Your system, a `predict(case)` function and an optional `setup()` |
-| `score.py` | Your scorer, a `score(case, output)` function |
+| `score.py` | Your scorer, a `score(case, output)` function, and an optional `extra_metrics(results)` |
 | `data/dev.jsonl`, `data/test.jsonl` | Your cases, one JSON object per line, with `id`, `input`, `expected`, and `source` (`public`, `own` or `generated`). After you read a test answer by hand, add `"label_checked": "ok"` or `"fixed"`. An optional second test set goes in `data/test2.jsonl`. |
 | `scorer_examples.jsonl` | A right output and an almost right output for one dev case, e.g. `{"id": "dev-001", "output": ..., "expected_score": 0}` |
 | `data/inputs/`, `data/manifest.jsonl` | Your saved inputs. If you keep a large file out of git, list it in `data/manifest.jsonl` with a URL where we can download it. |
@@ -50,7 +81,8 @@ We also end it before any case runs when a commit would be unsafe or `log.csv` d
 Each message starts with "Problem" and says how to fix it. Everything else is a warning, and the run goes on.
 
 Each line of `runs/<run id>/predictions.jsonl` holds one case, with its `id`, `input`, `expected`, `output`, `score`,
-`correct` and `cost_usd`, and `error` if the case raised one. The run id is the time the run started, in UTC, e.g.
+`correct` and `cost_usd`. A line also has `source` if the case has one, `error` if the case raised one, and any
+other keys that your `score` returns. The run id is the time the run started, in UTC, e.g.
 `2026-12-01T10-14-03`, and the `date` column of `log.csv` holds the same time, e.g. `2026-12-01T10:14:03Z`.
 
 The first line of `log.csv` is exactly
@@ -63,6 +95,59 @@ date,commit,label,split,cases,partial,mean_score,correct,cost_usd,note
 You can add lines by hand with the same columns, and p3 keeps them.
 
 When you run the same cases twice, p3 lists the ids of the cases that scored differently in the two runs.
+
+## Metrics for the whole run
+
+p3 computes the mean score, the number of correct cases and the cost for every run. If you want other metrics for
+your project, e.g. micro-F1, write `extra_metrics(results)` in `score.py`, and p3 prints them and saves them in
+`runs/<run id>/extra_metrics.json`.
+
+The argument `results` is a list with one dictionary per case in the run. Each dictionary has the same fields as that
+case's line in `predictions.jsonl`, including any other fields that your `score` function returned, e.g. `tp`, `fp` and
+`fn`. With `--limit 20` the list has 20 dictionaries. Return a dictionary with one entry per metric. The key is the name
+you choose for the metric, and the value is its number, e.g. `{"micro_f1": 0.68}`. p3 prints each entry under the mean
+score and saves the dictionary in `runs/<run id>/extra_metrics.json`. p3 commits that file with the run. If
+`extra_metrics` raises an error or returns something else, p3 prints a warning and saves the run without
+`extra_metrics.json`.
+
+`score` can return more keys than `score` and `correct`, e.g. the counts you need for micro-F1, and p3 saves them on the
+case's line of `predictions.jsonl`. p3 leaves out a key that p3 already writes on that line (`id`, `input`, `expected`,
+`output`, `score`, `correct`, `cost_usd`, `error`, `no_cost` or `source`), and it warns you the first time. p3 also
+leaves out a value that it can't save as JSON.
+
+When your score can be any number from 0 to 1, e.g. an F1 score, you choose what `correct` means. In the example below,
+an output is correct only when it has no wrong items and no missing items.
+
+```python
+def score(case, output):
+    """Your metric for one case. p3 runs score on each case, and averages "score" over all the cases."""
+    found, wanted = set(output), set(case["expected"])
+    tp, fp, fn = len(found & wanted), len(found - wanted), len(wanted - found)
+    f1 = 2 * tp / (2 * tp + fp + fn) if tp + fp + fn else 1.0
+    return {"score": f1, "correct": fp == 0 and fn == 0, "tp": tp, "fp": fp, "fn": fn}
+
+
+def extra_metrics(results):
+    """Micro-F1 over all the cases, and the mean score of the cases your team wrote."""
+    tp = sum(r.get("tp", 0) for r in results)
+    fp = sum(r.get("fp", 0) for r in results)
+    fn = sum(r.get("fn", len(set(r["expected"]))) for r in results)
+    own = [r for r in results if r.get("source") == "own"]
+    return {
+        "micro_f1": 2 * tp / (2 * tp + fp + fn) if tp + fp + fn else 1.0,
+        "mean_score_own_cases": sum(r["score"] for r in own) / len(own) if own else None,
+    }
+```
+
+A case that raised an error in `predict` or `score` has no `tp`, `fp` or `fn`, so the example counts every expected
+item of that case as missing. When you run `python -m p3 run` with these two functions, you see lines like these,
+with made-up numbers:
+
+```
+  Mean score 0.62, 3 of 20 correct
+  Extra metrics: micro_f1 0.68, mean_score_own_cases 0.55
+  Cost $0.08
+```
 
 ## Models outside OpenAI
 
