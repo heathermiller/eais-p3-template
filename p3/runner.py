@@ -4,6 +4,7 @@ import csv
 import importlib
 import importlib.util
 import inspect
+import json
 import math
 import os
 import sys
@@ -21,6 +22,8 @@ from .common import (LOG, LOG_HEADER, PREDICT, SCORE, SPLITS, ZIP_NAME, P3Error,
 
 STARTER_PREDICT = "write your system in system/predict.py"   # the text of the starter code's predict()
 STARTER_SCORE = "write your scorer in score.py"
+# The keys p3 writes on each line of predictions.jsonl. score() may return other keys, but not these.
+OWN_KEYS = ("id", "input", "expected", "output", "score", "correct", "cost_usd", "error", "no_cost", "source")
 
 
 # ---- your code --------------------------------------------------------------------------------------------------
@@ -63,9 +66,11 @@ def load_function(root, rel, name, starter, what):
 class Scorer:
     def __init__(self, module):
         self.module = module
+        self.warned = False
 
     def score(self, case, output):
-        """{"score", "correct"} from your score(); raises ValueError for a result in the wrong form."""
+        """{"score", "correct"} from your score(), plus the other keys it returns that we can save as JSON; raises
+        ValueError for a result in the wrong form."""
         r = self.module.score(copy.deepcopy(case), copy.deepcopy(output))
         if not isinstance(r, dict) or "score" not in r or "correct" not in r:
             raise ValueError(f'score() must return {{"score": 0 to 1, "correct": True or False}}, not {r!r:.200}')
@@ -74,13 +79,51 @@ class Scorer:
             raise ValueError(f"score() returned score {s!r}; it must be a number from 0 to 1")
         if not isinstance(c, bool):
             raise ValueError(f"score() returned correct {c!r}; it must be True or False")
-        return {"score": float(s), "correct": c}
+        out = {"score": float(s), "correct": c}
+        for k, v in r.items():
+            if not isinstance(k, str) or k in ("score", "correct"):
+                continue
+            if k in OWN_KEYS:
+                if not self.warned:
+                    self.warned = True
+                    say(f'  Warning: score() returned "{k}", which p3 already writes on each line of '
+                        f'predictions.jsonl, so we left it out. Give it another name in score.py.')
+                continue
+            try:
+                json_dumps(v)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            out[k] = copy.deepcopy(v)
+        return out
+
+
+def extra_metrics(module, results):
+    """The dict from your extra_metrics(results) in score.py, or None if there is none or it went wrong."""
+    fn = getattr(module, "extra_metrics", None)
+    if not callable(fn):
+        return None
+    try:
+        r = fn(copy.deepcopy(results))
+    except Exception as e:  # the team's code
+        say(f"  Warning: extra_metrics() in score.py raised an error, so we saved no extra metrics: {short_error(e)}")
+        return None
+    try:
+        if not isinstance(r, dict) or not all(isinstance(k, str) for k in r):
+            raise ValueError
+        json_dumps(r)
+    except (TypeError, ValueError, RecursionError):
+        say(f'  Warning: extra_metrics() in score.py must return a dict of names and JSON values, e.g. '
+            f'{{"micro_f1": 0.68}}, not {r!r:.200}. We saved no extra metrics.')
+        return None
+    return r
 
 
 def one_case(predict, scorer, case):
     """The line of predictions.jsonl for one case. An error in predict or score gives the case a score of 0."""
     line = {"id": case["id"], "input": case["input"], "expected": case["expected"], "output": None, "score": 0.0,
             "correct": False, "cost_usd": 0.0}
+    if "source" in case:
+        line["source"] = case["source"]
     try:
         p = predict({"id": case["id"], "input": copy.deepcopy(case["input"])})  # never the expected answer
         if not isinstance(p, dict) or "output" not in p:
@@ -179,6 +222,13 @@ def duration(seconds):
     return f"{s // 3600} h {s % 3600 // 60} min"
 
 
+def shown(value):
+    """A value from extra_metrics() as we print it: numbers like the mean score, anything else as JSON."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return number(value, 2)
+    return json_dumps(value)
+
+
 def money(x):
     return f"${x:.2f}" if x == 0 or x >= 0.01 else f"${x:.4f}"
 
@@ -261,9 +311,10 @@ def run(split="dev", limit=None, ids=None, label="simple version", note="", work
     t0 = time.monotonic()
     lines = execute(predict_module.predict, scorer, chosen, run_dir, workers)
     seconds = time.monotonic() - t0
+    saved = [{k: v for k, v in line.items() if k != "no_cost"} for line in lines]
     with open(run_dir / "predictions.jsonl", "w", encoding="utf-8", newline="\n") as f:  # in case order
-        for line in lines:
-            f.write(json_dumps({k: v for k, v in line.items() if k != "no_cost"}) + "\n")
+        for line in saved:
+            f.write(json_dumps(line) + "\n")
 
     n = len(lines)
     mean = sum(x["score"] for x in lines) / n
@@ -271,6 +322,14 @@ def run(split="dev", limit=None, ids=None, label="simple version", note="", work
     cost = sum(x["cost_usd"] for x in lines)
     say(f"  {n:,} of {plural(n, 'case')} done in {duration(seconds)}")
     say(f"  Mean score {number(mean, 2)}, {correct:,} of {n:,} correct")
+    extra = extra_metrics(scorer.module, saved)
+    run_files = [f"runs/{run_id}/predictions.jsonl"]
+    if extra is not None:
+        with open(run_dir / "extra_metrics.json", "w", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(extra, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+        run_files.append(f"runs/{run_id}/extra_metrics.json")
+        if extra:
+            say("  Extra metrics: " + ", ".join(f"{k} {shown(v)}" for k, v in extra.items()))
     say(f"  Cost {money(cost)}")
     for kind, where in (("predict", "predict"), ("score", "score.py")):
         bad = [x for x in lines if x.get("error", "").startswith(kind + ":")]
@@ -293,7 +352,7 @@ def run(split="dev", limit=None, ids=None, label="simple version", note="", work
         else:
             say(f"  Compared with run {run_id_of(r['date'])} ({same}, same cases): every case scored the same.")
 
-    guard(root, [f"runs/{run_id}/predictions.jsonl"])  # before we change log.csv
+    guard(root, run_files)  # before we change log.csv
     append_log(root, {"date": started.strftime("%Y-%m-%dT%H:%M:%SZ"), "commit": code_commit, "label": label,
                       "split": split, "cases": str(n), "partial": "yes" if partial else "no",
                       "mean_score": number(mean, 4), "correct": str(correct), "cost_usd": number(cost, 6),
