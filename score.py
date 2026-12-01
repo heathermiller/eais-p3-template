@@ -7,6 +7,8 @@ and warns you when score() gives a different score from the one you wrote there.
 
 
 def score(case, output):
+    # If score calls a model, e.g. a judge, add p3.cost_usd(response) after each call and return the total as
+    # cost_usd. p3 adds it to the cost of the case.
     raise NotImplementedError("write your scorer in score.py")
 
 

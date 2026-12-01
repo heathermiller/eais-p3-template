@@ -155,7 +155,8 @@ def read_all(root, split):
 
 
 def check_scorer_examples(root, dev_by_id, scorer):
-    """Run score.py on each line of scorer_examples.jsonl and print the Scorer examples section. Only warnings."""
+    """Run score.py on each line of scorer_examples.jsonl and print the Scorer examples section. Only warnings.
+    Returns the total cost_usd that score() returned for the examples."""
     say("Scorer examples")
     path = Path(root) / SCORER_EXAMPLES
     warnings, examples = [], []
@@ -182,7 +183,7 @@ def check_scorer_examples(root, dev_by_id, scorer):
     if not examples:
         warnings.append(f"{SCORER_EXAMPLES} has no examples yet. Add a right output and an almost right output for "
                         f"one dev case.")
-    mismatches = 0
+    mismatches, cost = 0, 0.0
     for ex in examples:
         expected = ex["expected_score"]
         kind = "right output" if expected == 1 else "almost right output"
@@ -192,6 +193,7 @@ def check_scorer_examples(root, dev_by_id, scorer):
             warnings.append(f"for {ex['id']}, score.py raised an error on the {kind}: {type(e).__name__}: {e}")
             mismatches += 1
             continue
+        cost += got.get("cost_usd", 0.0)
         if got["score"] != expected:
             warnings.append(f"for {ex['id']}, you expected {expected:g} for the {kind}, but score.py gave "
                             f"{got['score']}.")
@@ -204,3 +206,4 @@ def check_scorer_examples(root, dev_by_id, scorer):
         say(f"  {plural(len(examples), 'example')}, and score.py gave the score you expected for each.")
     for w in warnings:
         say("  Warning: " + w)
+    return cost
