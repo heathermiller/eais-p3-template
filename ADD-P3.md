@@ -123,6 +123,10 @@ def predict(case):
     return {"output": output, "cost_usd": cost}
 ```
 
+To count the cost, add `cost += p3.cost_usd(response)` after each model call, as in "Cost" in
+[README.md](README.md#cost). `predict` can also return other fields, e.g. the number of tokens, and p3 saves them on
+the case's line of `predictions.jsonl`.
+
 You can also write a `setup()` function in the same file, which p3 calls once before the first case, e.g. to load an
 index.
 

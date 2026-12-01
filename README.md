@@ -81,8 +81,9 @@ We also end it before any case runs when a commit would be unsafe or `log.csv` d
 Each message starts with "Problem" and says how to fix it. Everything else is a warning, and the run goes on.
 
 Each line of `runs/<run id>/predictions.jsonl` holds one case, with its `id`, `input`, `expected`, `output`, `score`,
-`correct` and `cost_usd`. A line also has `source` if the case has one, `error` if the case raised one, and any
-other keys that your `score` returns. The run id is the time the run started, in UTC, e.g.
+`correct`, `cost_usd` and `predict_seconds`. `predict_seconds` is how long your `predict` ran on that case, in seconds.
+A line also has `source` if the case has one, `error` if the case raised one, and `score_cost_usd` if your `score`
+returned a cost above 0. It also has any other keys that your `predict` or `score` returns. The run id is the time the run started, in UTC, e.g.
 `2026-12-01T10-14-03`, and the `date` column of `log.csv` holds the same time, e.g. `2026-12-01T10:14:03Z`.
 
 The first line of `log.csv` is exactly
@@ -110,10 +111,12 @@ score and saves the dictionary in `runs/<run id>/extra_metrics.json`. p3 commits
 `extra_metrics` raises an error or returns something else, p3 prints a warning and saves the run without
 `extra_metrics.json`.
 
-`score` can return more keys than `score` and `correct`, e.g. the counts you need for micro-F1, and p3 saves them on the
-case's line of `predictions.jsonl`. p3 leaves out a key that p3 already writes on that line (`id`, `input`, `expected`,
-`output`, `score`, `correct`, `cost_usd`, `error`, `no_cost` or `source`), and it warns you the first time. p3 also
-leaves out a value that it can't save as JSON.
+`predict` can return more keys than `output` and `cost_usd`, e.g. the number of tokens, and `score` can return more
+keys than `score` and `correct`, e.g. the counts you need for micro-F1. p3 saves them on the case's line of
+`predictions.jsonl`. p3 leaves out a key that p3 already writes on that line (`id`, `input`, `expected`, `output`,
+`score`, `correct`, `cost_usd`, `score_cost_usd`, `predict_seconds`, `error`, `no_cost` or `source`), and it warns you
+the first time. If `predict` and `score` both return a key with the same name, p3 keeps the value from `score` and
+warns you. p3 also leaves out a value that it can't save as JSON.
 
 When your score can be any number from 0 to 1, e.g. an F1 score, you choose what `correct` means. In the example below,
 an output is correct only when it has no wrong items and no missing items.
@@ -148,6 +151,26 @@ with made-up numbers:
   Extra metrics: micro_f1 0.68, mean_score_own_cases 0.55
   Cost $0.08
 ```
+
+## Cost
+
+`cost_usd` is the cost of the model calls for one case, in US dollars. To count it, write `import p3` at the top of
+the file, start with `cost = 0.0`, and add this line after every model call in `predict` or `score`:
+
+```python
+cost += p3.cost_usd(response)
+```
+
+The line works for calls through the course app and for calls through OpenRouter. Return the total as `cost_usd`
+from `predict`, and also from `score` if your `score` calls a model, e.g. a judge. p3 adds the cost from `score` to
+the cost of the case and saves it on the case's line as `score_cost_usd`. The `cost_usd` column of `log.csv` is the
+total for the run, including the calls that `score` made for your scorer examples.
+
+If `predict` returns no cost, or 0, for every case in a run, p3 prints a warning after the run. If your team runs its
+model on its own computer, the calls cost nothing, so you can return 0 and ignore the warning.
+
+LangChain removes the cost field from the response, and DSPy keeps it in a different place. If you use either one,
+see the Project 3 page of the course app for how to read the cost.
 
 ## Models outside OpenAI
 

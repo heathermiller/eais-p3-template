@@ -18,12 +18,37 @@ from . import cases as case_files
 from .common import (LOG, LOG_HEADER, PREDICT, SCORE, SPLITS, ZIP_NAME, P3Error, commit, git, guard, json_dumps,
                      key_values, refuse_tracked_env,
                      json_loads, lines_of, load_dotenv, plural, redact, remember_keys, require_repo, run_id_of, say,
-                     some_ids, utc_now)
+                     some_ids, utc_now, warn_once)
 
 STARTER_PREDICT = "write your system in system/predict.py"   # the text of the starter code's predict()
 STARTER_SCORE = "write your scorer in score.py"
-# The keys p3 writes on each line of predictions.jsonl. score() may return other keys, but not these.
-OWN_KEYS = ("id", "input", "expected", "output", "score", "correct", "cost_usd", "error", "no_cost", "source")
+# The keys p3 writes on each line of predictions.jsonl. predict() and score() may return other keys, but not these.
+OWN_KEYS = ("id", "input", "expected", "output", "score", "correct", "cost_usd", "error", "no_cost", "source",
+            "predict_seconds", "score_cost_usd")
+
+
+def check_cost(cost, fn):
+    """Raises ValueError unless cost is a number of US dollars, 0 or more."""
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not 0 <= cost < math.inf:
+        raise ValueError(f"{fn}() returned cost_usd {cost!r}; it must be a number of US dollars, 0 or more")
+
+
+def extra_fields(r, fn, rel, skip):
+    """The keys of r other than `skip` and OWN_KEYS whose values we can save as JSON. Warns once about own keys."""
+    out = {}
+    for k, v in r.items():
+        if not isinstance(k, str) or k in skip:
+            continue
+        if k in OWN_KEYS:
+            warn_once(f"{fn} own key", f'  Warning: {fn}() returned "{k}", which p3 already writes on each line of '
+                                       f'predictions.jsonl, so we left it out. Give it another name in {rel}.')
+            continue
+        try:
+            json_dumps(v)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        out[k] = copy.deepcopy(v)
+    return out
 
 
 # ---- your code --------------------------------------------------------------------------------------------------
@@ -66,11 +91,10 @@ def load_function(root, rel, name, starter, what):
 class Scorer:
     def __init__(self, module):
         self.module = module
-        self.warned = False
 
     def score(self, case, output):
-        """{"score", "correct"} from your score(), plus the other keys it returns that we can save as JSON; raises
-        ValueError for a result in the wrong form."""
+        """{"score", "correct"} from your score(), its "cost_usd" if it returns one, plus the other keys it returns
+        that we can save as JSON; raises ValueError for a result in the wrong form."""
         r = self.module.score(copy.deepcopy(case), copy.deepcopy(output))
         if not isinstance(r, dict) or "score" not in r or "correct" not in r:
             raise ValueError(f'score() must return {{"score": 0 to 1, "correct": True or False}}, not {r!r:.200}')
@@ -80,20 +104,10 @@ class Scorer:
         if not isinstance(c, bool):
             raise ValueError(f"score() returned correct {c!r}; it must be True or False")
         out = {"score": float(s), "correct": c}
-        for k, v in r.items():
-            if not isinstance(k, str) or k in ("score", "correct"):
-                continue
-            if k in OWN_KEYS:
-                if not self.warned:
-                    self.warned = True
-                    say(f'  Warning: score() returned "{k}", which p3 already writes on each line of '
-                        f'predictions.jsonl, so we left it out. Give it another name in score.py.')
-                continue
-            try:
-                json_dumps(v)
-            except (TypeError, ValueError, RecursionError):
-                continue
-            out[k] = copy.deepcopy(v)
+        if "cost_usd" in r:
+            check_cost(r["cost_usd"], "score")
+            out["cost_usd"] = float(r["cost_usd"])
+        out.update(extra_fields(r, "score", SCORE, ("score", "correct", "cost_usd")))
         return out
 
 
@@ -125,21 +139,35 @@ def one_case(predict, scorer, case):
     if "source" in case:
         line["source"] = case["source"]
     try:
-        p = predict({"id": case["id"], "input": copy.deepcopy(case["input"])})  # never the expected answer
+        started = time.perf_counter()
+        try:
+            p = predict({"id": case["id"], "input": copy.deepcopy(case["input"])})  # never the expected answer
+        finally:
+            line["predict_seconds"] = round(time.perf_counter() - started, 3)
         if not isinstance(p, dict) or "output" not in p:
             raise ValueError(f'predict() must return {{"output": ..., "cost_usd": ...}}, not {p!r:.200}')
         cost = p.get("cost_usd", 0.0)
-        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not 0 <= cost < math.inf:
-            raise ValueError(f"predict() returned cost_usd {cost!r}; it must be a number of US dollars, 0 or more")
+        check_cost(cost, "predict")
         json_dumps(p["output"])
         line["output"], line["cost_usd"] = copy.deepcopy(p["output"]), float(cost)
-        if "cost_usd" not in p:
-            line["no_cost"] = True
+        if not cost:
+            line["no_cost"] = "zero" if "cost_usd" in p else "missing"
+        from_predict = extra_fields(p, "predict", PREDICT, ("output", "cost_usd"))
+        line.update(from_predict)
     except Exception as e:
         line["error"] = "predict: " + short_error(e)
         return line
     try:
-        line.update(scorer.score(case, line["output"]))
+        r = scorer.score(case, line["output"])
+        for k in r:
+            if k in from_predict:
+                warn_once("both", f'  Warning: predict() and score() both returned "{k}", so we kept the value from '
+                                  f'score().')
+        score_cost = r.pop("cost_usd", 0.0)
+        line.update(r)
+        if score_cost > 0:
+            line["cost_usd"] += score_cost
+            line["score_cost_usd"] = score_cost
     except Exception as e:
         line["error"] = "score: " + short_error(e)
     return line
@@ -271,7 +299,7 @@ def run(split="dev", limit=None, ids=None, label="simple version", note="", work
     scorer = Scorer(load_function(root, SCORE, "score", STARTER_SCORE, "score"))
     all_cases, dev_by_id = case_files.read_all(root, split)
     chosen = choose(all_cases, limit, ids, split)
-    case_files.check_scorer_examples(root, dev_by_id, scorer)
+    examples_cost = case_files.check_scorer_examples(root, dev_by_id, scorer)  # we add it to the run's cost
     rows = read_log(root)
     refuse_tracked_env(root, "run again")
     for name, value in (("--label", label), ("--note", note)):
@@ -319,7 +347,7 @@ def run(split="dev", limit=None, ids=None, label="simple version", note="", work
     n = len(lines)
     mean = sum(x["score"] for x in lines) / n
     correct = sum(1 for x in lines if x["correct"])
-    cost = sum(x["cost_usd"] for x in lines)
+    cost = sum(x["cost_usd"] for x in lines) + examples_cost
     say(f"  {n:,} of {plural(n, 'case')} done in {duration(seconds)}")
     say(f"  Mean score {number(mean, 2)}, {correct:,} of {n:,} correct")
     extra = extra_metrics(scorer.module, saved)
@@ -337,8 +365,12 @@ def run(split="dev", limit=None, ids=None, label="simple version", note="", work
             say(f"  {plural(len(bad), 'case')} raised an error in {where} and scored 0: "
                 f"{some_ids([x['id'] for x in bad])}.")
             say(f"  The first error, for {bad[0]['id']}: {bad[0]['error'][len(kind) + 2:]}")
-    no_cost = [x["id"] for x in lines if x.get("no_cost")]
-    if no_cost:
+    ran = [x for x in lines if not x.get("error", "").startswith("predict:")]
+    no_cost = [x["id"] for x in ran if x.get("no_cost") == "missing"]
+    if ran and all(x.get("no_cost") for x in ran):
+        say(f"  Warning: predict returned no cost for {len(ran):,} of {plural(n, 'case')}. Add cost += "
+            f'p3.cost_usd(response) after each model call. See "Cost" in README.md.')
+    elif no_cost:
         say(f"  Warning: predict returned no cost_usd for {plural(len(no_cost), 'case')}, so we counted their cost "
             f"as 0.")
     prev = previous_same_cases(root, rows, split, [x["id"] for x in lines])

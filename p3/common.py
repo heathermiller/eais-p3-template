@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 # The names p3 uses. p3 reads and writes them in the folder where you run it.
@@ -46,6 +47,35 @@ def some_ids(ids, most=10):
     ids = [str(i) for i in ids]
     shown = ", ".join(ids[:most])
     return shown + (f" and {len(ids) - most} more" if len(ids) > most else "")
+
+
+_WARNED = set()   # the warnings we already printed in this run
+_WARNED_LOCK = threading.Lock()
+
+
+def warn_once(key, msg):
+    """say(msg) the first time we see `key` in this run; predict may run in several threads."""
+    with _WARNED_LOCK:
+        if key in _WARNED:
+            return
+        _WARNED.add(key)
+    say(msg)
+
+
+# ---- cost -------------------------------------------------------------------------------------------------------
+
+def cost_usd(response):
+    """The cost in US dollars of one model call, from its response: `cost_usd` (the course app) or `usage.cost`
+    (OpenRouter). Works on a response object of the OpenAI library and on a plain dict. 0.0 if there is no cost."""
+    def field(x, name):
+        return x.get(name) if isinstance(x, dict) else getattr(x, name, None)
+
+    for value in (field(response, "cost_usd"), field(field(response, "usage"), "cost")):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    warn_once("no cost in response", '  Warning: we found no cost in a model response, so we counted its cost as 0. '
+                                     'See "Cost" in README.md.')
+    return 0.0
 
 
 # ---- time -------------------------------------------------------------------------------------------------------
